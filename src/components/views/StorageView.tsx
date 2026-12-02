@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Check, ChevronLeft, ChevronRight, Eye, FileText, Image as ImageIcon, ListChecks, Mountain, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Eye, FileText, Folder, Image as ImageIcon, ListChecks, FolderKanban, RefreshCw, RotateCcw, Trash2, X } from "lucide-react";
 import { todoKey, useStore } from "../../store";
 import * as api from "../../api";
 import { SCRATCH } from "../../api";
@@ -8,7 +8,7 @@ import { subjectStyle } from "../../subjects";
 import { Eyes } from "../Eyes";
 import { ContextMenu, type MenuItem } from "../ContextMenu";
 import { dueLabel, ymd } from "../../dates";
-import { monogram, openTerminalHere } from "./ProjectsView";
+import { monogram, openTerminalHere, showProjectFolder } from "./ProjectsView";
 
 type Section = "images" | "notes" | "tasks" | "projects" | "subjects" | "tags" | "trash";
 type SortKey = "size" | "date" | "name";
@@ -20,6 +20,7 @@ const TRASH_KINDS: { key: TrashKind; label: string }[] = [
   { key: "note", label: "Notes" },
   { key: "image", label: "Images" },
   { key: "project", label: "Projects" },
+  { key: "folder", label: "Folders" },
   { key: "task", label: "Tasks" },
 ];
 /** A right-click menu: which list it came from and the rows it acts on.
@@ -56,7 +57,7 @@ const fmtDate = (secs: number) => {
 /** Nothing links it: no live note, no deleted note, no project logo. */
 const isUnused = (i: api.ImageInfo) => !i.used_by.length && !i.used_in_trash && !i.used_by_projects?.length;
 
-const noteLabel = (name: string) => (name === SCRATCH ? "Untitled" : name);
+const noteLabel = (name: string) => (name === SCRATCH ? "Untitled" : api.noteLabel(name));
 const sum = (xs: { bytes: number }[]) => xs.reduce((a, x) => a + x.bytes, 0);
 
 /** A destructive button that needs a second click within 3s ("are you sure"
@@ -102,7 +103,9 @@ function ConfirmButton({
 /** Storage → Images preview: one big image, its details, and a filmstrip.
  *  ←/→ or ↑/↓ step through `images` (the list as filtered + sorted), Home /
  *  End jump, Delete trashes the shown image, Esc / ✕ / backdrop close. */
-function ImagePreview({
+/** Full-size image preview. Also used by a project's gallery, which passes
+ *  its own `details` in place of the "Used in" block. */
+export function ImagePreview({
   images,
   index,
   setIndex,
@@ -110,14 +113,17 @@ function ImagePreview({
   onClose,
   onTrash,
   onOpenNote,
+  details,
 }: {
   images: api.ImageInfo[];
   index: number;
   setIndex: (i: number) => void;
   srcFor: (file: string) => string;
   onClose: () => void;
-  onTrash: (file: string) => void;
+  /** Omitted: no Move to trash (e.g. a project file shown from All files). */
+  onTrash?: (file: string) => void;
   onOpenNote: (name: string) => void;
+  details?: ReactNode;
 }) {
   const img = images[index];
   const stripRef = useRef<HTMLDivElement>(null);
@@ -136,7 +142,7 @@ function ImagePreview({
       else if (e.key === "Home") setIndex(0);
       else if (e.key === "End") setIndex(last);
       else if (e.key === "Escape") onClose();
-      else if (e.key === "Delete" && img) onTrash(img.file);
+      else if (e.key === "Delete" && img && onTrash) onTrash(img.file);
       else return;
       e.preventDefault();
       e.stopPropagation();
@@ -182,6 +188,7 @@ function ImagePreview({
           <span className="pv-meta">
             {fmtBytes(img.bytes)} · {fmtDate(img.modified)}
           </span>
+          {details ?? (<>
           <span className="pv-label">Used in</span>
           <div className="pv-uses">
             {img.used_by.map((n) => (
@@ -199,9 +206,12 @@ function ImagePreview({
             )}
             {unused && <span className="st-badge">Unused</span>}
           </div>
-          <button className="st-btn danger pv-trash" onClick={() => onTrash(img.file)}>
-            <Trash2 size={13} strokeWidth={2.2} /> Move to trash <kbd>Del</kbd>
-          </button>
+          </>)}
+          {onTrash && (
+            <button className="st-btn danger pv-trash" onClick={() => onTrash(img.file)}>
+              <Trash2 size={13} strokeWidth={2.2} /> Move to trash <kbd>Del</kbd>
+            </button>
+          )}
           <span className="pv-keys">
             <kbd>←</kbd>
             <kbd>→</kbd> browse · <kbd>Esc</kbd> close
@@ -227,6 +237,7 @@ function ImagePreview({
 
 export function StorageView() {
   const notesList = useStore((s) => s.notes);
+  const notesIn = (project: string) => notesList.filter((n) => n.project === project).length;
   const tags = useStore((s) => s.tags);
   const todos = useStore((s) => s.todos);
   const colors = useStore((s) => s.settings?.subject_colors);
@@ -497,6 +508,9 @@ export function StorageView() {
           return null;
         });
         if (back) st.restoreTrashedTasks(back.tasks, { subject: name, swatch: back.colour });
+      } else if (kind === "folder") {
+        // Back into its project (a folder in notes/ if the project is gone).
+        await api.restoreFolder(id).catch((e) => failed.push(String(e)));
       } else await api.restoreImage(id).catch((e) => failed.push(String(e)));
     }
     if (taskIds.length) {
@@ -509,6 +523,7 @@ export function StorageView() {
     setSelected(new Set());
     await refreshTrash();
     if (keys.some((k) => k.startsWith("project:"))) await useStore.getState().refreshProjects();
+    if (keys.some((k) => k.startsWith("folder:"))) await useStore.getState().refreshNotes();
     await load();
     if (failed.length) flash(failed[0]);
   };
@@ -635,8 +650,8 @@ export function StorageView() {
         const p = projects.find((x) => x.name === one);
         return [
           { label: "Open", onClick: () => useStore.getState().openProject(one) },
-          { label: "Show folder", onClick: () => api.openProjectFolder(one).catch(() => {}) },
-          { label: "Open terminal here", onClick: () => openTerminalHere(one) },
+          { label: "Open terminal", onClick: () => openTerminalHere(one) },
+          { label: "Show in folder", onClick: () => showProjectFolder(one) },
           { label: "-" },
           armedItem(`Delete project + ${taskCount(p?.total ?? 0)}`, "Click again to delete", () => deleteProject(one)),
         ];
@@ -727,10 +742,23 @@ export function StorageView() {
       if (n >= 1 && n <= SECTIONS.length) {
         e.preventDefault();
         switchTo(SECTIONS[n - 1].key);
-      } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && ids.length) {
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        // Previous / next section tab, stopping at the ends.
+        const at = SECTIONS.findIndex((s) => s.key === section);
+        const to = SECTIONS[at + (e.key === "ArrowRight" ? 1 : -1)];
+        if (to) {
+          e.preventDefault();
+          switchTo(to.key);
+        }
+      } else if ((e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") && ids.length) {
         e.preventDefault();
         const at = anchor !== null ? ids.indexOf(anchor) : -1;
-        const next = ids[at < 0 ? 0 : Math.max(0, Math.min(ids.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))];
+        const next =
+          e.key === "Home"
+            ? ids[0]
+            : e.key === "End"
+              ? ids[ids.length - 1]
+              : ids[at < 0 ? 0 : Math.max(0, Math.min(ids.length - 1, at + (e.key === "ArrowDown" ? 1 : -1)))];
         setSelected(new Set([next]));
         setAnchor(next);
         setArmed(null);
@@ -1094,7 +1122,7 @@ export function StorageView() {
               disabled={sel.length !== 1}
               onClick={() => useStore.getState().openProject(sel[0])}
             >
-              <Mountain size={13} strokeWidth={2.2} /> Open
+              <FolderKanban size={13} strokeWidth={2.2} /> Open
             </button>
             <ConfirmButton
               id={`proj-delete:${sel[0] ?? ""}`}
@@ -1139,8 +1167,7 @@ export function StorageView() {
                   )}
                   <span className="st-name">{p.name}</span>
                   <span className="st-use st-dim">
-                    {p.done}/{p.total} tasks · {p.project.notes.length}{" "}
-                    {p.project.notes.length === 1 ? "note" : "notes"}
+                    {p.done}/{p.total} tasks · {notesIn(p.name)} {notesIn(p.name) === 1 ? "note" : "notes"}
                   </span>
                   <span className="st-date">{fmtDate(p.modified)}</span>
                   <span className="st-size">{fmtBytes(p.bytes)}</span>
@@ -1337,7 +1364,9 @@ export function StorageView() {
                     {t.kind === "note" ? (
                       <FileText size={15} strokeWidth={2} />
                     ) : t.kind === "project" ? (
-                      <Mountain size={15} strokeWidth={2} />
+                      <FolderKanban size={15} strokeWidth={2} />
+                    ) : t.kind === "folder" ? (
+                      <Folder size={15} strokeWidth={2} />
                     ) : t.kind === "task" ? (
                       <ListChecks size={15} strokeWidth={2} />
                     ) : (
@@ -1350,6 +1379,8 @@ export function StorageView() {
                       ? "Note"
                       : t.kind === "project"
                         ? `Project · ${t.detail}`
+                        : t.kind === "folder"
+                        ? `Folder · ${t.detail}`
                         : t.kind === "task"
                           ? t.detail
                             ? `Task · ${t.detail}`

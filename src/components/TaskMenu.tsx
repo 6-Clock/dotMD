@@ -2,7 +2,8 @@ import { useCallback } from "react";
 import { todoIndex, useStore } from "../store";
 import { ContextMenu } from "./ContextMenu";
 
-/** The right-click menu for a task card (To-do list, Board, Calendar).
+/** The right-click menu for a task card (To-do list, Board, Calendar,
+ *  project Tasks): Edit… first; a plain click opens the viewer instead.
  *  One instance, opened through `store.setTaskMenu`. */
 export function TaskMenu() {
   const menu = useStore((s) => s.taskMenu);
@@ -20,8 +21,9 @@ export function TaskMenu() {
       y={menu.y}
       onClose={close}
       items={[
-        { label: todo.done ? "Mark not done" : "Mark done", onClick: () => st.toggleTodoAt(index) },
         { label: "Edit…", onClick: () => st.setEditingTodo(index) },
+        { label: "View", onClick: () => st.viewTodo(index) },
+        { label: todo.done ? "Mark not done" : "Mark done", onClick: () => st.toggleTodoAt(index) },
         { label: "-" },
         { label: "Delete", danger: true, onClick: () => st.deleteTodoAt(index) },
       ]}

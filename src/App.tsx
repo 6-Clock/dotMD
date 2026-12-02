@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import { Trash2, X } from "lucide-react";
+import { AlertCircle, Trash2, X } from "lucide-react";
 import { isFullView, useStore } from "./store";
+import { noteLabel } from "./api";
 import { comboFromEvent, runBinding } from "./actions";
 import { TitleBar } from "./components/TitleBar";
 import { ActivityBar } from "./components/ActivityBar";
@@ -15,10 +16,9 @@ import { Board } from "./components/views/Board";
 import { Calendar } from "./components/views/Calendar";
 import { StorageView } from "./components/views/StorageView";
 import { ProjectsView } from "./components/views/ProjectsView";
-import { TerminalView } from "./components/views/TerminalView";
-import { EditTodoModal } from "./components/EditTodoModal";
 import { ImageLightbox } from "./components/ImageLightbox";
 import { TaskMenu } from "./components/TaskMenu";
+import { TaskViewer } from "./components/TaskViewer";
 import { Eyes } from "./components/Eyes";
 
 function Toast() {
@@ -47,7 +47,7 @@ function DeletedToast() {
   if (!deleted) return null;
   const msg =
     deleted.titles.length === 1
-      ? `Moved “${deleted.titles[0]}” to trash`
+      ? `Moved “${noteLabel(deleted.titles[0])}” to trash`
       : `Moved ${deleted.titles.length} notes to trash`;
   return (
     <div className="toast toast-raise" role="status">
@@ -82,6 +82,24 @@ function UndoToast() {
   );
 }
 
+/** Something went wrong (a failed move, a name clash, no terminal found…). */
+function NoticeToast() {
+  const notice = useStore((s) => s.notice);
+  const dismiss = useStore((s) => s.dismissNotice);
+  if (!notice) return null;
+  return (
+    <div className="toast toast-notice" role="alert">
+      <span className="toast-icon danger">
+        <AlertCircle size={15} strokeWidth={2.4} />
+      </span>
+      <span className="toast-msg">{notice}</span>
+      <button className="toast-close" aria-label="Dismiss" onClick={dismiss}>
+        <X size={13} strokeWidth={2.4} />
+      </button>
+    </div>
+  );
+}
+
 function DeletedSubjectToast() {
   const d = useStore((s) => s.deletedSubject);
   const undo = useStore((s) => s.undoDeleteSubject);
@@ -109,7 +127,6 @@ export default function App() {
   const content = useStore((s) => s.content);
   const filed = useStore((s) => s.filed);
   const activeView = useStore((s) => s.activeView);
-  const editingTodo = useStore((s) => s.editingTodo);
   const deleted = useStore((s) => s.deleted);
   const deletedSubject = useStore((s) => s.deletedSubject);
   const undo = useStore((s) => s.undo);
@@ -132,7 +149,13 @@ export default function App() {
     let projectsTimer: number | undefined;
     const unProjects = listen("projects-changed", () => {
       window.clearTimeout(projectsTimer);
-      projectsTimer = window.setTimeout(() => useStore.getState().refreshProjects(), 200);
+      // A project file can point at a different folder: notes and tasks follow.
+      projectsTimer = window.setTimeout(async () => {
+        const s = useStore.getState();
+        await s.refreshProjects();
+        await s.refreshNotes();
+        await s.reloadTodos();
+      }, 200);
     });
     const unTodo = listen("todo-changed", () => {
       window.clearTimeout(todoTimer);
@@ -261,6 +284,14 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [undo]);
 
+  // Auto-dismiss a notice.
+  const notice = useStore((s) => s.notice);
+  useEffect(() => {
+    if (!notice) return;
+    const id = window.setTimeout(() => useStore.getState().dismissNotice(), 6000);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
   // Auto-dismiss the delete-subject toast.
   useEffect(() => {
     if (!deletedSubject) return;
@@ -285,19 +316,19 @@ export default function App() {
           {activeView === "calendar" && <Calendar />}
           {activeView === "projects" && <ProjectsView />}
           {activeView === "storage" && <StorageView />}
-          {activeView === "terminal" && <TerminalView />}
         </div>
       </div>
       <StatusBar />
       {overlay === "switcher" && <NoteSwitcher />}
       {overlay === "search" && <SearchOverlay />}
-      {editingTodo !== null && <EditTodoModal key={editingTodo} />}
       <ImageLightbox />
+      <TaskViewer />
       <TaskMenu />
       <Toast />
       <DeletedToast />
       <DeletedSubjectToast />
       <UndoToast />
+      <NoticeToast />
     </div>
   );
 }

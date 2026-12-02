@@ -49,6 +49,11 @@ pub(crate) fn images_dir(app: &AppHandle) -> Result<PathBuf, String> {
 pub(crate) fn projects_dir(app: &AppHandle) -> Result<PathBuf, String> {
     sub(app, "projects")
 }
+/// trash/folders/, created on demand. One entry per deleted project folder
+/// (`<stamp>__<folder id with ∕ for />`), with everything that was in it.
+pub(crate) fn folders_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    sub(app, "folders")
+}
 /// trash/tasks.md (not created).
 pub(crate) fn tasks_file(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = storage::data_dir(app)?.join(ROOT);

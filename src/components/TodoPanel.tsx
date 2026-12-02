@@ -17,7 +17,6 @@ export function TodoPanel() {
   const todos = useStore((s) => s.todos);
   const toggleTodoAt = useStore((s) => s.toggleTodoAt);
   const deleteTodoAt = useStore((s) => s.deleteTodoAt);
-  const setEditingTodo = useStore((s) => s.setEditingTodo);
   const colors = useStore((s) => s.settings?.subject_colors);
 
   const [composing, setComposing] = useState(false);
@@ -68,6 +67,10 @@ export function TodoPanel() {
       e.preventDefault();
       const row = ordered[selected];
       if (row) toggleTodoAt(row.index);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const row = ordered[selected];
+      if (row) useStore.getState().viewTodo(row.index, ordered.map((o) => o.index));
     } else if (e.key === "a") {
       e.preventDefault();
       setComposing(true);
@@ -133,7 +136,7 @@ export function TodoPanel() {
                   className={`todo-item ${todo.done ? "done" : ""} ${pos === selected ? "selected" : ""}`}
                   style={subjectStyle(todo.subject, colors)}
                   onClick={() => setSelected(pos)}
-                  onDoubleClick={() => setEditingTodo(index)}
+                  onDoubleClick={() => useStore.getState().viewTodo(index, ordered.map((o) => o.index))}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     setSelected(pos);
@@ -151,11 +154,11 @@ export function TodoPanel() {
                   <div className="todo-body">
                     <span
                       className="todo-text"
-                      title="Click to edit"
+                      title="Click to view"
                       onClick={(e) => {
                         e.stopPropagation();
                         setSelected(pos);
-                        setEditingTodo(index);
+                        useStore.getState().viewTodo(index, ordered.map((o) => o.index));
                       }}
                     >
                       {todo.text}

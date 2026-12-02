@@ -12,6 +12,9 @@ pub const SCRATCH: &str = "scratch";
 /// moved into `trash/` at startup by `trash::migrate_layout`.
 pub const TRASH: &str = crate::trash::OLD;
 
+/// A note in the app. `name` is its **id** (see `note_path`): `Plan` /
+/// `Some folder/Plan` under notes/, `@<project stem>/docs/spec` inside a
+/// project's directory. Its display name is the last segment.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct NoteMeta {
     pub name: String,
@@ -20,6 +23,12 @@ pub struct NoteMeta {
     /// First line of body text after the title line ("" if none).
     #[serde(default)]
     pub preview: String,
+    /// The project whose directory holds it ("" = a loose note in notes/).
+    #[serde(default)]
+    pub project: String,
+    /// Path inside its root, without `.md` ("docs/spec"; "Plan" at the top).
+    #[serde(default)]
+    pub path: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -105,11 +114,11 @@ pub(crate) fn clean_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-/// A trash id (`<stamp>__<name>`): the same rules as a note name, but room
-/// for the 21-character stamp on top of a full-length name.
+/// A trash id (`<stamp>__<encoded id>`): the same rules as a note name, but
+/// room for the stamp and a whole encoded id (see `trash_base`).
 pub(crate) fn clean_trash_id(id: &str) -> Result<String, String> {
     let id = id.trim().trim_end_matches(".md").trim();
-    if id.is_empty() || id.len() > 160 {
+    if id.is_empty() || id.len() > TRASH_ID_MAX {
         return Err("Invalid trash id".into());
     }
     if id.contains("..") || id.contains('/') || id.contains('\\')
@@ -120,62 +129,186 @@ pub(crate) fn clean_trash_id(id: &str) -> Result<String, String> {
     Ok(id.to_string())
 }
 
-/// Every live note: `.md` files in notes/ and one level of folders under it
-/// (project folders, `notes/<Project>/`), skipping dot-folders like .trash.
-/// Names stay unique across folders, so a note is still found by name alone.
-pub(crate) fn note_files(notes: &Path) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    for dir in std::iter::once(notes.to_path_buf()).chain(note_folders(notes)) {
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-                    out.push((name.to_string(), path.clone()));
-                }
+// ---- Note ids --------------------------------------------------------------
+//
+// A note is addressed by where it lives, so two `README.md`s can coexist:
+//   `Plan`                  notes/Plan.md (a loose note)
+//   `Old folder/Plan`       notes/Old folder/Plan.md (a folder no project owns)
+//   `@Web/docs/spec`        <directory of the project whose file is Web.md>/docs/spec.md
+//   `scratch`               system/scratch.md (Untitled)
+// Project directories are notes/<file stem>/ for a project kept in dotMD, or
+// the folder it is linked to (`folder:` in its front matter).
+
+/// Folders never walked for notes (build output, dependencies, VCS…).
+const SKIP_DIRS: &[&str] =
+    &["node_modules", "target", "dist", "build", "out", "vendor", "venv", "__pycache__", "assets", "gallery"];
+/// dotMD's task file in a project directory (see todo.rs); not a note.
+pub const TASKS_FILE: &str = "TASKS.md";
+const MAX_DEPTH: usize = 12;
+const MAX_NOTES: usize = 20_000;
+
+/// A live note on disk.
+pub(crate) struct NoteFile {
+    pub id: String,
+    pub path: PathBuf,
+    /// Owning project's name ("" = loose).
+    pub project: String,
+    /// Path inside its root, without `.md`.
+    pub rel: String,
+}
+
+impl NoteFile {
+    /// Display name: the last segment of the id.
+    pub fn label(&self) -> &str {
+        self.rel.rsplit('/').next().unwrap_or(&self.rel)
+    }
+}
+
+/// Where notes are found: notes/ (loose) and every project's directory.
+pub(crate) struct NoteRoot {
+    /// "" for notes/, `@<stem>` for a project.
+    pub prefix: String,
+    pub dir: PathBuf,
+    pub project: String,
+}
+
+pub(crate) fn note_roots(app: &AppHandle) -> Result<Vec<NoteRoot>, String> {
+    let mut roots = vec![NoteRoot { prefix: String::new(), dir: notes_dir(app)?, project: String::new() }];
+    for d in crate::projects::dirs(app)? {
+        roots.push(NoteRoot { prefix: format!("@{}", d.stem), dir: d.dir, project: d.name });
+    }
+    Ok(roots)
+}
+
+fn walk(dir: &Path, rel: &str, skip: &[&Path], tasks_root: bool, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+    if depth > MAX_DEPTH || out.len() >= MAX_NOTES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            if SKIP_DIRS.contains(&name.as_str()) || skip.iter().any(|s| *s == path) {
+                continue;
             }
+            let sub = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            walk(&path, &sub, skip, false, depth + 1, out);
+        } else if kind.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+            if tasks_root && name == TASKS_FILE {
+                continue;
+            }
+            let stem = &name[..name.len() - 3];
+            out.push((if rel.is_empty() { stem.to_string() } else { format!("{rel}/{stem}") }, path));
         }
     }
-    out
 }
 
-/// Folders directly under notes/ that hold notes (not .trash or other dot-folders).
-pub(crate) fn note_folders(notes: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(notes) else { return Vec::new() };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir() && !p.file_name().and_then(|n| n.to_str()).unwrap_or(".").starts_with('.')
-        })
-        .collect()
-}
-
-/// Where note `name` lives right now: notes/ first, then its folders.
-pub(crate) fn find_note(notes: &Path, name: &str) -> Option<PathBuf> {
-    let file = format!("{name}.md");
-    let root = notes.join(&file);
-    if root.exists() {
-        return Some(root);
+/// Every live note: loose ones under notes/ (any depth, minus the folders
+/// projects own) and everything in each project's directory.
+pub(crate) fn all_notes(app: &AppHandle) -> Result<Vec<NoteFile>, String> {
+    let roots = note_roots(app)?;
+    let data = data_dir(app)?;
+    let mut out = Vec::new();
+    for root in &roots {
+        // Never walk into another root (a project folder inside notes/, or one
+        // linked folder nested in another), nor into dotMD's data folder from
+        // a linked folder that contains it.
+        let mut skip: Vec<&Path> = roots.iter().filter(|r| r.dir != root.dir).map(|r| r.dir.as_path()).collect();
+        if !root.prefix.is_empty() {
+            skip.push(&data);
+        }
+        let mut found = Vec::new();
+        walk(&root.dir, "", &skip, !root.prefix.is_empty(), 0, &mut found);
+        for (rel, path) in found {
+            let id = if root.prefix.is_empty() { rel.clone() } else { format!("{}/{rel}", root.prefix) };
+            out.push(NoteFile { id, path, project: root.project.clone(), rel });
+        }
     }
-    note_folders(notes).into_iter().map(|d| d.join(&file)).find(|p| p.exists())
+    Ok(out)
 }
 
-/// Path of note `name`: its current file in any folder, or notes/<name>.md
-/// for a note that doesn't exist yet.
-pub(crate) fn note_path(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
-    let name = clean_name(name)?;
-    // The protected scratch note lives in system/, everything else in notes/.
-    if name == SCRATCH {
-        return Ok(system_dir(app)?.join(format!("{name}.md")));
+/// Validate an id: `/`-separated segments that each pass `clean_name`; only
+/// the first may start with `@` (a project).
+pub(crate) fn clean_id(id: &str) -> Result<String, String> {
+    let id = id.trim().trim_end_matches(".md").trim();
+    if id.is_empty() {
+        return Err("Note name cannot be empty".into());
     }
-    let notes = notes_dir(app)?;
-    Ok(find_note(&notes, &name).unwrap_or_else(|| notes.join(format!("{name}.md"))))
+    let mut parts = Vec::new();
+    for seg in id.split('/') {
+        parts.push(clean_name(seg)?);
+    }
+    if parts.len() == 1 && parts[0].starts_with('@') {
+        return Err("Invalid note path".into());
+    }
+    Ok(parts.join("/"))
 }
 
-/// Whether a live note called `name` exists in notes/ or any of its folders.
-pub(crate) fn taken(notes: &Path, name: &str) -> bool {
-    find_note(notes, name).is_some()
+/// The folder and file name an id points at (the file may not exist yet).
+fn resolve_id(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let id = clean_id(id)?;
+    if id == SCRATCH {
+        return Ok(system_dir(app)?.join(format!("{SCRATCH}.md")));
+    }
+    let mut segs: Vec<&str> = id.split('/').collect();
+    let base = if let Some(stem) = segs[0].strip_prefix('@') {
+        let dir = crate::projects::dir_by_stem(app, stem)?.ok_or("Project not found")?;
+        segs.remove(0);
+        dir
+    } else {
+        notes_dir(app)?
+    };
+    let last = segs.pop().unwrap_or_default();
+    let mut path = base;
+    for s in segs {
+        path.push(s);
+    }
+    Ok(path.join(format!("{last}.md")))
+}
+
+/// Path of note `id` (see above). A bare name that isn't in notes/ itself
+/// falls back to the first note anywhere with that name, so links and tabs
+/// from before ids still open.
+pub(crate) fn note_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let path = resolve_id(app, id)?;
+    let clean = clean_id(id)?;
+    if !path.exists() && clean != SCRATCH && !clean.contains('/') {
+        if let Some(n) = all_notes(app)?.into_iter().find(|n| n.label() == clean) {
+            return Ok(n.path);
+        }
+    }
+    Ok(path)
+}
+
+/// Exactly where `id` points, without the by-name fallback (for creating).
+pub(crate) fn note_path_exact(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    resolve_id(app, id)
+}
+
+/// The id of a note file (inverse of `note_path`); None outside every root.
+pub(crate) fn id_of(app: &AppHandle, path: &Path) -> Result<Option<String>, String> {
+    if path.parent() == Some(system_dir(app)?.as_path()) {
+        return Ok(path.file_stem().and_then(|s| s.to_str()).map(str::to_string));
+    }
+    Ok(all_notes(app)?.into_iter().find(|n| n.path == path).map(|n| n.id))
+}
+
+/// `id` with its last segment replaced by `label`.
+fn sibling_id(id: &str, label: &str) -> String {
+    match id.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/{label}"),
+        None => label.to_string(),
+    }
+}
+
+/// Last segment of an id (its display name).
+pub(crate) fn label_of(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// One-time move of a legacy scratch from notes/ into system/. Preserves
@@ -273,7 +406,7 @@ pub fn retire_daily(app: &AppHandle) -> Result<(), String> {
         trash.join(format!("{stem}.md"))
     } else {
         let dir = notes_dir(app)?;
-        let name = unique_name("Daily", |cand| taken(&dir, cand));
+        let name = unique_name("Daily", |cand| dir.join(format!("{cand}.md")).exists());
         dir.join(format!("{name}.md"))
     };
     fs::rename(&old, &dest).map_err(|e| e.to_string())
@@ -281,17 +414,66 @@ pub fn retire_daily(app: &AppHandle) -> Result<(), String> {
 
 // ---- Commands -------------------------------------------------------------
 
+/// Notes, tags and project folders in one call: one walk over the notes,
+/// each file read once (`refreshNotes` runs on every save and watcher event).
+#[derive(Serialize)]
+pub struct Library {
+    pub notes: Vec<NoteMeta>,
+    pub tags: Vec<TagCount>,
+    pub folders: Vec<FolderMeta>,
+}
+
+#[tauri::command]
+pub fn list_all(app: AppHandle) -> Result<Library, String> {
+    let (notes, tags) = notes_and_tags(&app)?;
+    Ok(Library { notes, tags, folders: list_folders(app)? })
+}
+
+fn notes_and_tags(app: &AppHandle) -> Result<(Vec<NoteMeta>, Vec<TagCount>), String> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut notes = Vec::new();
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in all_notes(app)? {
+        let content = fs::read_to_string(&n.path).unwrap_or_default();
+        let mut seen = HashSet::new();
+        for tag in extract_tags(&content) {
+            if seen.insert(tag.clone()) {
+                map.entry(tag).or_default().push(n.id.clone());
+            }
+        }
+        notes.push(NoteMeta {
+            title: title_from(&content, n.label()),
+            preview: preview_from(&content),
+            modified: modified_secs(&n.path),
+            project: n.project,
+            path: n.rel,
+            name: n.id,
+        });
+    }
+    notes.sort_by(|a, b| b.modified.cmp(&a.modified));
+    notes.sort_by_key(|n| n.name != SCRATCH);
+    Ok((notes, tag_counts(map)))
+}
+
+/// Tag → notes, busiest tag first.
+fn tag_counts(map: std::collections::BTreeMap<String, Vec<String>>) -> Vec<TagCount> {
+    let mut out: Vec<TagCount> = map.into_iter().map(|(tag, notes)| TagCount { tag, notes }).collect();
+    out.sort_by(|a, b| b.notes.len().cmp(&a.notes.len()).then(a.tag.cmp(&b.tag)));
+    out
+}
+
 #[tauri::command]
 pub fn list_notes(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
-    let dir = notes_dir(&app)?;
     let mut notes = Vec::new();
-    for (name, path) in note_files(&dir) {
-        let content = fs::read_to_string(&path).unwrap_or_default();
+    for n in all_notes(&app)? {
+        let content = fs::read_to_string(&n.path).unwrap_or_default();
         notes.push(NoteMeta {
-            title: title_from(&content, &name),
+            title: title_from(&content, n.label()),
             preview: preview_from(&content),
-            modified: modified_secs(&path),
-            name,
+            modified: modified_secs(&n.path),
+            project: n.project,
+            path: n.rel,
+            name: n.id,
         });
     }
     // Most recently modified first; scratch always pinned to the top.
@@ -318,17 +500,353 @@ pub fn note_modified(app: AppHandle, name: String) -> Result<u64, String> {
 
 #[tauri::command]
 pub fn save_note(app: AppHandle, name: String, content: String) -> Result<(), String> {
-    let path = note_path(&app, &name)?;
+    // Exactly this id's file: never the by-name fallback, which could land
+    // in a different note with the same name (e.g. this one was deleted on disk).
+    let path = note_path_exact(&app, &name)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     write_atomic(&path, &content)
 }
 
+/// Create an empty note at `name` (an id; folders are created as needed).
 #[tauri::command]
 pub fn create_note(app: AppHandle, name: String) -> Result<(), String> {
-    let path = note_path(&app, &name)?;
+    let path = note_path_exact(&app, &name)?;
     if path.exists() {
         return Err("A note with that name already exists".into());
     }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     write_atomic(&path, "")
+}
+
+/// Create a folder inside a project directory or notes/ (`@Web/docs`).
+#[tauri::command]
+pub fn create_folder(app: AppHandle, path: String) -> Result<(), String> {
+    let id = clean_id(&path)?;
+    check_folder_name(label_of(&id))?;
+    let dir = folder_path(&app, &id)?;
+    if dir.exists() {
+        return Err("A folder with that name is already there".into());
+    }
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())
+}
+
+/// Move a note into another folder: `dest` is "" (loose, notes/), `@Web`
+/// (a project's top level) or `@Web/docs`. Keeps the name, adding " 2"… on a
+/// clash. Returns the new id.
+#[tauri::command]
+pub fn move_note(app: AppHandle, name: String, dest: String) -> Result<String, String> {
+    if clean_id(&name)? == SCRATCH {
+        return Err("Untitled can't be moved".into());
+    }
+    let src = note_path_exact(&app, &name)?;
+    if !src.exists() {
+        return Err("Note does not exist".into());
+    }
+    let old_id = id_of(&app, &src)?.unwrap_or(clean_id(&name)?);
+    let label = src.file_stem().and_then(|s| s.to_str()).unwrap_or("note").to_string();
+    let dest = dest.trim().trim_matches('/');
+    // `dest` is a folder, not a note: a bare `@stem` (a project's top level)
+    // is valid here, which `clean_id` would reject, so check each segment.
+    let prefix = if dest.is_empty() {
+        String::new()
+    } else {
+        let segs = dest.split('/').map(clean_name).collect::<Result<Vec<_>, _>>()?;
+        format!("{}/", segs.join("/"))
+    };
+    // Find the destination folder once (any name in it resolves there). A
+    // project that's gone (renamed, deleted) is an error, never a retry loop.
+    let dir = note_path_exact(&app, &format!("{prefix}{label}"))
+        .map_err(|_| "That project or folder no longer exists".to_string())?
+        .parent()
+        .ok_or("No folder")?
+        .to_path_buf();
+    // Already there: nothing to move (no "Plan 2").
+    if src.parent() == Some(dir.as_path()) {
+        return Ok(old_id);
+    }
+    let free = unique_name(&label, |cand| dir.join(format!("{cand}.md")).exists());
+    let id = format!("{prefix}{free}");
+    let to = dir.join(format!("{free}.md"));
+    if let Some(dir) = to.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Relative image links point at the same files from the new folder.
+    let content = fs::read_to_string(&src).unwrap_or_default();
+    let (from_dir, to_dir) = (src.parent().unwrap_or(Path::new("")), to.parent().unwrap_or(Path::new("")));
+    let relinked = relink_images(&content, from_dir, to_dir);
+    move_path(&src, &to)?;
+    if relinked != content {
+        write_atomic(&to, &relinked)?;
+    }
+    // Links to it (and its own links, read from the new place) follow.
+    crate::links::retarget(&app, &[(old_id, id.clone())])?;
+    Ok(id)
+}
+
+// ---- Folders inside a project ----------------------------------------------
+
+/// A folder in a project's directory (empty ones too). `id` = `@stem/docs`.
+#[derive(Serialize, Clone)]
+pub struct FolderMeta {
+    pub id: String,
+    pub project: String,
+    pub path: String,
+}
+
+fn walk_dirs(dir: &Path, rel: &str, skip: &[&Path], depth: usize, out: &mut Vec<String>) {
+    if depth > MAX_DEPTH || out.len() >= MAX_NOTES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) || skip.iter().any(|s| *s == path) {
+            continue;
+        }
+        if entry.file_type().map(|k| k.is_dir()).unwrap_or(false) {
+            let sub = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            out.push(sub.clone());
+            walk_dirs(&path, &sub, skip, depth + 1, out);
+        }
+    }
+}
+
+/// Every folder inside every project's directory (same skips as notes).
+#[tauri::command]
+pub fn list_folders(app: AppHandle) -> Result<Vec<FolderMeta>, String> {
+    let roots = note_roots(&app)?;
+    let data = data_dir(&app)?;
+    let mut out = Vec::new();
+    for root in roots.iter().filter(|r| !r.prefix.is_empty()) {
+        let mut skip: Vec<&Path> = roots.iter().filter(|r| r.dir != root.dir).map(|r| r.dir.as_path()).collect();
+        skip.push(&data);
+        let mut found = Vec::new();
+        walk_dirs(&root.dir, "", &skip, 0, &mut found);
+        out.extend(found.into_iter().map(|path| FolderMeta {
+            id: format!("{}/{path}", root.prefix),
+            project: root.project.clone(),
+            path,
+        }));
+    }
+    Ok(out)
+}
+
+/// Absolute path of folder `id` (`@stem/docs`; never a project's top level).
+fn folder_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let id = clean_id(id)?;
+    if !id.starts_with('@') {
+        return Err("Folders live in projects".into());
+    }
+    Ok(note_path_exact(app, &id)?.with_extension(""))
+}
+
+/// Folder names dotMD keeps for itself (or hides): assets/ holds images.
+fn check_folder_name(name: &str) -> Result<String, String> {
+    let name = clean_name(name)?;
+    if name.eq_ignore_ascii_case("assets") || SKIP_DIRS.contains(&name.as_str()) {
+        return Err(format!("\"{name}\" is reserved. Pick another name."));
+    }
+    Ok(name)
+}
+
+/// Rename a project folder in place; returns its new id. Notes inside get
+/// new ids, and links that name them by path or id follow.
+#[tauri::command]
+pub fn rename_folder(app: AppHandle, id: String, to: String) -> Result<String, String> {
+    let id = clean_id(&id)?;
+    let src = folder_path(&app, &id)?;
+    if !src.is_dir() {
+        return Err("Folder not found".into());
+    }
+    let name = check_folder_name(to.trim())?;
+    let dst = src.parent().ok_or("No parent")?.join(&name);
+    if dst.exists() && !same_file(&src, &dst) {
+        return Err("A folder with that name is already there".into());
+    }
+    let inside: Vec<String> = all_notes(&app)?.into_iter().map(|n| n.id).filter(|n| n.starts_with(&format!("{id}/"))).collect();
+    fs::rename(&src, &dst).map_err(|e| format!("Couldn't rename the folder ({e}). Is it open in a terminal or another app?"))?;
+    let new_id = sibling_id(&id, &name);
+    let moves: Vec<(String, String)> =
+        inside.into_iter().map(|old| { let new = format!("{new_id}{}", &old[id.len()..]); (old, new) }).collect();
+    crate::links::retarget(&app, &moves)?;
+    Ok(new_id)
+}
+
+/// Move a project folder (and everything in it, not just notes) to
+/// trash/folders/ as one item. Returns the trash name (the restore id).
+#[tauri::command]
+pub fn delete_folder(app: AppHandle, id: String) -> Result<String, String> {
+    let id = clean_id(&id)?;
+    let src = folder_path(&app, &id)?;
+    if !src.is_dir() {
+        return Err("Folder not found".into());
+    }
+    let trash = crate::trash::folders_dir(&app)?;
+    let stem = crate::trash::free_stem(&trash, &trash_base(&id), "");
+    move_path(&src, &trash.join(&stem))?;
+    Ok(stem)
+}
+
+/// Put a trashed folder back where it was (" 2" if that name is taken now;
+/// as a folder in notes/ if its project is gone). Returns its id.
+#[tauri::command]
+pub fn restore_folder(app: AppHandle, stem: String) -> Result<String, String> {
+    let stem = clean_trash_id(&stem)?;
+    let src = crate::trash::folders_dir(&app)?.join(&stem);
+    if !src.is_dir() {
+        return Err("Trashed folder not found".into());
+    }
+    let original = clean_id(&original_from_trash(&stem)).unwrap_or_else(|_| "Restored folder".into());
+    let original = match folder_path(&app, &original) {
+        Ok(_) => original,
+        Err(_) => clean_name(label_of(&original)).unwrap_or_else(|_| "Restored folder".into()),
+    };
+    let place = |id: &str| -> Result<PathBuf, String> {
+        if id.starts_with('@') { folder_path(&app, id) } else { Ok(notes_dir(&app)?.join(id)) }
+    };
+    let label = label_of(&original).to_string();
+    let mut target = original.clone();
+    let mut n = 2;
+    while place(&target)?.exists() {
+        target = sibling_id(&original, &format!("{label} {n}"));
+        n += 1;
+    }
+    let dest = place(&target)?;
+    if let Some(dir) = dest.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    move_path(&src, &dest)?;
+    Ok(target)
+}
+
+/// Move a file or folder; across drives (a linked folder on another disk and
+/// the trash) a plain rename fails, so copy then remove.
+pub(crate) fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
+    let err = match fs::rename(src, dst) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    // Only a move to another drive falls back to copy + delete. Anything
+    // else (a folder locked by a terminal, access denied) fails as is, so a
+    // live folder is never left half-deleted.
+    // Windows ERROR_NOT_SAME_DEVICE = 17, Unix EXDEV = 18.
+    let cross = if cfg!(windows) { err.raw_os_error() == Some(17) } else { err.raw_os_error() == Some(18) };
+    if !cross {
+        return Err(match err.kind() {
+            std::io::ErrorKind::PermissionDenied => {
+                "It's in use (a terminal or another app has it open). Close it and try again".to_string()
+            }
+            _ => err.to_string(),
+        });
+    }
+    if let Err(e) = copy_tree(src, dst) {
+        // Leave the source untouched and drop the partial copy.
+        let _ = if dst.is_dir() { fs::remove_dir_all(dst) } else { fs::remove_file(dst) };
+        return Err(e);
+    }
+    if src.is_dir() {
+        fs::remove_dir_all(src).map_err(|e| e.to_string())
+    } else {
+        fs::remove_file(src).map_err(|e| e.to_string())
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    if src.is_dir() {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dst).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+/// `path` with `.` / `..` folded away (no disk access).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Relative path from folder `from` to `to`, with `/` separators.
+fn relative(from: &Path, to: &Path) -> Option<String> {
+    let (a, b): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if common == 0 {
+        return None; // different drives
+    }
+    let mut parts: Vec<String> = vec!["..".into(); a.len() - common];
+    parts.extend(b[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    Some(parts.join("/"))
+}
+
+/// Rewrite relative `![alt](path)` links in a note moving from folder `from`
+/// to folder `to`, so they still point at the same image files. Links to
+/// files that don't exist, URLs and absolute paths are left alone.
+pub(crate) fn relink_images(content: &str, from: &Path, to: &Path) -> String {
+    if from == to || !content.contains("![") {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(i) = rest.find("![") {
+        // The alt text ends at the first `]` on the same line, and the link
+        // only counts when `(` comes right after it; otherwise this `![` is
+        // just text and the search moves on.
+        let alt_end = rest[i + 2..].find(|c: char| c == ']' || c == '\n').map(|j| i + 2 + j);
+        let close = match alt_end {
+            Some(k) if rest[k..].starts_with("](") => k + 2,
+            _ => {
+                out.push_str(&rest[..i + 2]);
+                rest = &rest[i + 2..];
+                continue;
+            }
+        };
+        let Some(end) = rest[close..].find(|c: char| c == ')' || c == '\n').map(|j| close + j) else { break };
+        if rest.as_bytes()[end] != b')' {
+            out.push_str(&rest[..close]);
+            rest = &rest[close..];
+            continue;
+        }
+        let url = &rest[close..end];
+        out.push_str(&rest[..close]);
+        let u = url.trim();
+        let plain = !u.is_empty() && !u.contains(':') && !u.starts_with('/') && !u.starts_with('\\') && !u.contains(' ');
+        let target = normalize(&from.join(u));
+        match (plain && target.exists()).then(|| relative(to, &target)).flatten() {
+            Some(rel) => out.push_str(&rel),
+            None => out.push_str(url),
+        }
+        out.push(')');
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Absolute folder of a note (for resolving its relative image links).
+/// Also lets the webview load images from that folder's assets/.
+#[tauri::command]
+pub fn note_dir(app: AppHandle, name: String) -> Result<String, String> {
+    let path = note_path(&app, &name)?;
+    let dir = path.parent().ok_or("No folder")?.to_path_buf();
+    crate::images::allow_assets_near(&app, &dir);
+    Ok(dir.to_string_lossy().into_owned())
 }
 
 /// Delete = move the note into trash/notes/ (restorable), not a hard remove.
@@ -337,17 +855,19 @@ pub fn create_note(app: AppHandle, name: String) -> Result<(), String> {
 /// trash file stem (empty if the note didn't exist) so callers can undo exactly.
 #[tauri::command]
 pub fn delete_note(app: AppHandle, name: String) -> Result<String, String> {
-    let clean = clean_name(&name)?;
+    let clean = clean_id(&name)?;
     if clean == SCRATCH {
         return Err("The scratch note cannot be deleted".into());
     }
-    let path = note_path(&app, &name)?;
+    let path = note_path_exact(&app, &name)?;
     if !path.exists() {
         return Ok(String::new());
     }
+    // Remember where it lived (its id), so a restore puts it back there.
+    let id = id_of(&app, &path)?.unwrap_or(clean);
     let trash = trash_dir(&app)?;
-    let stem = crate::trash::free_stem(&trash, &clean, ".md");
-    fs::rename(&path, trash.join(format!("{stem}.md"))).map_err(|e| e.to_string())?;
+    let stem = crate::trash::free_stem(&trash, &trash_base(&id), ".md");
+    move_path(&path, &trash.join(format!("{stem}.md")))?;
     Ok(stem)
 }
 
@@ -366,22 +886,21 @@ fn unique_name(base: &str, exists: impl Fn(&str) -> bool) -> String {
     }
 }
 
-/// Copy a note's content into a uniquified "<name> copy" and return the new name.
+/// Copy a note's content into a uniquified "<name> copy" next to it and
+/// return the new id.
 #[tauri::command]
 pub fn duplicate_note(app: AppHandle, name: String) -> Result<String, String> {
-    let src = note_path(&app, &name)?;
+    let src = note_path_exact(&app, &name)?;
     if !src.exists() {
         return Err("Note does not exist".into());
     }
     let content = fs::read_to_string(&src).map_err(|e| e.to_string())?;
-    let clean = clean_name(&name)?;
-    let notes = notes_dir(&app)?;
-    let base = format!("{clean} copy");
-    let target = unique_name(&base, |cand| taken(&notes, cand));
-    // The copy sits next to the original (same project folder).
-    let dir = src.parent().map(Path::to_path_buf).unwrap_or(notes);
+    let id = id_of(&app, &src)?.unwrap_or(clean_id(&name)?);
+    let dir = src.parent().ok_or("No folder")?.to_path_buf();
+    let base = format!("{} copy", label_of(&id));
+    let target = unique_name(&base, |cand| dir.join(format!("{cand}.md")).exists());
     write_atomic(&dir.join(format!("{target}.md")), &content)?;
-    Ok(target)
+    Ok(sibling_id(&id, &target))
 }
 
 /// Open the OS file manager with the note's `.md` file selected.
@@ -418,12 +937,45 @@ pub(crate) fn reveal_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The original note name encoded in a trash file stem (`<stamp>__<name>`).
-pub(crate) fn original_from_trash(stem: &str) -> String {
-    match stem.split_once("__") {
-        Some((_, rest)) => rest.to_string(),
-        None => stem.to_string(),
+/// Trash file names can't hold `/`, so a note id's separators are stored as
+/// `∕` (U+2215 DIVISION SLASH): `@Web∕docs∕spec`.
+const ID_SEP: char = '\u{2215}';
+pub(crate) fn encode_trash_id(id: &str) -> String {
+    id.replace('/', &ID_SEP.to_string())
+}
+
+/// Longest trash id `clean_trash_id` accepts (bytes). File systems allow
+/// about 255 per name; this leaves room for `.md` and a `-2` on a clash.
+const TRASH_ID_MAX: usize = 240;
+/// Longest encoded id kept in a trash name: the stamp (`YYYY-MM-DD HH.MM.SS`)
+/// and `__` take 21 bytes, a clash suffix a few more.
+const TRASH_BASE_MAX: usize = TRASH_ID_MAX - 30;
+
+/// The part of a trash name after the stamp: the encoded id, so a restore
+/// goes back to the same place, or just the last segment when the whole id
+/// would be too long for a file name (that one restores as a loose item).
+pub(crate) fn trash_base(id: &str) -> String {
+    let enc = encode_trash_id(id);
+    if enc.len() <= TRASH_BASE_MAX {
+        enc
+    } else {
+        label_of(id).to_string()
     }
+}
+
+/// Whether `a` and `b` are the same file on disk (a case-only rename on
+/// Windows/macOS), not two files whose names differ only in case (Linux).
+fn same_file(a: &Path, b: &Path) -> bool {
+    b.exists() && matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The original note id encoded in a trash file stem (`<stamp>__<id>`).
+pub(crate) fn original_from_trash(stem: &str) -> String {
+    let rest = match stem.split_once("__") {
+        Some((_, rest)) => rest,
+        None => stem,
+    };
+    rest.replace(ID_SEP, "/")
 }
 
 /// List trashed notes, newest first. `name` is the trash file stem (used for
@@ -443,9 +995,11 @@ pub fn list_trash(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
             None => continue,
         };
         out.push(NoteMeta {
-            title: original_from_trash(&stem),
+            title: label_of(&original_from_trash(&stem)).to_string(),
             preview: String::new(),
             modified: modified_secs(&path),
+            project: String::new(),
+            path: String::new(),
             name: stem,
         });
     }
@@ -462,15 +1016,24 @@ pub fn restore_note(app: AppHandle, name: String) -> Result<String, String> {
     if !src.exists() {
         return Err("Trashed note not found".into());
     }
-    let original = clean_name(&original_from_trash(&stem))?;
-    let dir = notes_dir(&app)?;
+    // Back where it lived; a note whose project is gone comes back loose.
+    let original = clean_id(&original_from_trash(&stem)).unwrap_or_else(|_| "Restored note".into());
+    let original = match note_path_exact(&app, &original) {
+        Ok(_) => original,
+        Err(_) => clean_name(label_of(&original)).unwrap_or_else(|_| "Restored note".into()),
+    };
+    let label = label_of(&original).to_string();
     let mut target = original.clone();
     let mut n = 1;
-    while taken(&dir, &target) {
-        target = format!("{original}-{n}");
+    while note_path_exact(&app, &target)?.exists() {
+        target = sibling_id(&original, &format!("{label}-{n}"));
         n += 1;
     }
-    fs::rename(&src, dir.join(format!("{target}.md"))).map_err(|e| e.to_string())?;
+    let dest = note_path_exact(&app, &target)?;
+    if let Some(dir) = dest.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    move_path(&src, &dest)?;
     Ok(target)
 }
 
@@ -508,14 +1071,13 @@ pub(crate) fn extract_tags(content: &str) -> Vec<String> {
 #[tauri::command]
 pub fn scan_tags(app: AppHandle) -> Result<Vec<TagCount>, String> {
     use std::collections::{BTreeMap, HashSet};
-    let dir = notes_dir(&app)?;
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, path) in note_files(&dir) {
-        let content = fs::read_to_string(&path).unwrap_or_default();
+    for n in all_notes(&app)? {
+        let content = fs::read_to_string(&n.path).unwrap_or_default();
         let mut seen = HashSet::new();
         for tag in extract_tags(&content) {
             if seen.insert(tag.clone()) {
-                map.entry(tag).or_default().push(name.clone());
+                map.entry(tag).or_default().push(n.id.clone());
             }
         }
     }
@@ -527,30 +1089,29 @@ pub fn scan_tags(app: AppHandle) -> Result<Vec<TagCount>, String> {
     Ok(out)
 }
 
+/// Rename a note in place: `to` is the new name (not a path). Returns the
+/// note's new id. `[[links]]` to it (by name, by path, or by id) follow.
 #[tauri::command]
-pub fn rename_note(app: AppHandle, from: String, to: String) -> Result<(), String> {
-    let from_clean = clean_name(&from)?;
-    if from_clean == SCRATCH {
+pub fn rename_note(app: AppHandle, from: String, to: String) -> Result<String, String> {
+    if clean_id(&from)? == SCRATCH {
         return Err("The scratch note cannot be renamed".into());
     }
-    let to_clean = clean_name(&to)?;
-    let notes = notes_dir(&app)?;
-    let from_path = note_path(&app, &from)?;
+    let to_clean = clean_name(label_of(to.trim()))?;
+    let from_path = note_path_exact(&app, &from)?;
     if !from_path.exists() {
         return Err("Note does not exist".into());
     }
-    if to_clean == SCRATCH || taken(&notes, &to_clean) {
+    let from_id = id_of(&app, &from_path)?.unwrap_or(clean_id(&from)?);
+    let to_path = from_path.parent().ok_or("No folder")?.join(format!("{to_clean}.md"));
+    if to_clean == SCRATCH || (to_path.exists() && !same_file(&from_path, &to_path)) {
         return Err("A note with that name already exists".into());
     }
-    // A renamed note stays in its folder.
-    let to_path = from_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(notes)
-        .join(format!("{to_clean}.md"));
     fs::rename(&from_path, &to_path).map_err(|e| e.to_string())?;
-    // Keep [[links]] pointing at the note under its new name.
-    crate::links::rewrite_links(&app, &from_clean, &clean_name(&to)?)
+    let to_id = sibling_id(&from_id, &to_clean);
+    // Links that pointed at it (by id, path or name, read from where each
+    // link is written) follow, in one pass.
+    crate::links::retarget(&app, &[(from_id, to_id.clone())])?;
+    Ok(to_id)
 }
 
 /// Simple case-insensitive full-text scan. No index — fine for thousands of
@@ -561,15 +1122,14 @@ pub fn search_notes(app: AppHandle, query: String) -> Result<Vec<SearchHit>, Str
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let dir = notes_dir(&app)?;
     let mut hits = Vec::new();
-    for (name, path) in note_files(&dir) {
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let title = title_from(&content, &name);
+    for n in all_notes(&app)? {
+        let content = fs::read_to_string(&n.path).unwrap_or_default();
+        let title = title_from(&content, n.label());
         for (i, line) in content.lines().enumerate() {
             if line.to_lowercase().contains(&needle) {
                 hits.push(SearchHit {
-                    name: name.clone(),
+                    name: n.id.clone(),
                     title: title.clone(),
                     line: i + 1,
                     snippet: line.trim().chars().take(160).collect(),
@@ -592,7 +1152,7 @@ pub fn file_text(app: AppHandle, content: String) -> Result<String, String> {
     let dir = notes_dir(&app)?;
     let mut name = base.clone();
     let mut n = 1;
-    while taken(&dir, &name) {
+    while dir.join(format!("{name}.md")).exists() {
         name = format!("{base}-{n}");
         n += 1;
     }
@@ -688,5 +1248,42 @@ mod tests {
         assert_eq!(original_from_trash("1700000000-1__foo"), "foo");
         assert_eq!(original_from_trash("1700000000__a__b"), "a__b");
         assert_eq!(original_from_trash("weird"), "weird");
+        let id = "@Web/docs/spec";
+        assert_eq!(original_from_trash(&format!("2026-11-16 10.00.00__{}", encode_trash_id(id))), id);
+    }
+
+    #[test]
+    fn relinks_images_for_the_new_folder() {
+        let dir = std::env::temp_dir().join(format!("dotmd-relink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::create_dir_all(dir.join("notes/Web/docs")).unwrap();
+        fs::write(dir.join("assets/a.png"), b"x").unwrap();
+        let text = "hi ![](../assets/a.png) and ![x](https://e.com/b.png) ![](../assets/missing.png)";
+        let out = relink_images(text, &dir.join("notes"), &dir.join("notes/Web/docs"));
+        assert_eq!(out, "hi ![](../../../assets/a.png) and ![x](https://e.com/b.png) ![](../assets/missing.png)");
+        let back = relink_images(&out, &dir.join("notes/Web/docs"), &dir.join("notes"));
+        assert_eq!(back, text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_folder_names() {
+        assert!(check_folder_name("assets").is_err());
+        assert!(check_folder_name("Assets").is_err());
+        assert!(check_folder_name("node_modules").is_err());
+        assert_eq!(check_folder_name("docs").unwrap(), "docs");
+    }
+
+    #[test]
+    fn ids_validate_segments() {
+        assert_eq!(clean_id("@Web/docs/spec.md").unwrap(), "@Web/docs/spec");
+        assert_eq!(clean_id("Plan").unwrap(), "Plan");
+        assert!(clean_id("@Web").is_err());
+        assert!(clean_id("a/../b").is_err());
+        assert!(clean_id("a//b").is_err());
+        assert!(clean_id("a\\b").is_err());
+        assert_eq!(sibling_id("@Web/docs/spec", "plan"), "@Web/docs/plan");
+        assert_eq!(sibling_id("Plan", "Idea"), "Idea");
     }
 }

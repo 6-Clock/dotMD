@@ -400,14 +400,22 @@ fn merge_settings(dest: &Path, theirs: &[u8]) -> Result<bool, String> {
     Ok(changed)
 }
 
-/// The live note with the same name as backup entry `rel` (a `notes/` .md),
-/// if it sits somewhere else (another folder under notes/).
+/// For a backup entry at the top of notes/ (`notes/x.md`): the live note
+/// with that name in one of notes/'s folders (older builds kept every name
+/// unique, and a project may have moved it into its folder since).
 fn same_name_elsewhere(root: &Path, rel: &Path) -> Option<PathBuf> {
-    if rel.extension().and_then(|e| e.to_str()) != Some("md") {
+    if rel.extension().and_then(|e| e.to_str()) != Some("md") || rel.components().count() != 2 {
         return None;
     }
-    let name = rel.file_stem()?.to_str()?;
-    crate::storage::find_note(&root.join("notes"), name).filter(|p| *p != root.join(rel))
+    let file = rel.file_name()?;
+    let notes = root.join("notes");
+    fs::read_dir(&notes)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && !p.file_name().and_then(|n| n.to_str()).unwrap_or(".").starts_with('.'))
+        .map(|d| d.join(file))
+        .find(|p| p.is_file())
 }
 
 fn merge_into(root: &Path, zip: &mut zip::ZipArchive<File>) -> Result<ImportSummary, String> {

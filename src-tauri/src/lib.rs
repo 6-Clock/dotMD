@@ -1,12 +1,14 @@
 mod backup;
 mod config;
+mod files;
+mod gallery;
+mod git;
 mod images;
 mod links;
 mod migrate;
 mod projects;
 mod shell;
 mod storage;
-mod terminal;
 mod todo;
 mod trash;
 mod vault;
@@ -36,8 +38,7 @@ pub fn run() {
 
     builder = builder
         .plugin(tauri_plugin_window_state::Builder::default().build())
-        .plugin(tauri_plugin_dialog::init())
-        .manage(terminal::Terminals::default());
+        .plugin(tauri_plugin_dialog::init());
 
     #[cfg(desktop)]
     {
@@ -62,10 +63,16 @@ pub fn run() {
             }
             storage::ensure_scratch(handle)?;
             storage::retire_daily(handle)?;
-            // Linked notes move into their project's notes/<Project>/ folder.
+            // Older builds' linked notes move into their project's folder.
             if let Err(e) = projects::sync_folders(handle) {
                 eprintln!("project folder sync failed: {e}");
             }
+            // Project tasks live in each project's TASKS.md.
+            if let Err(e) = todo::resync(handle) {
+                eprintln!("task resync failed: {e}");
+            }
+            // Images in project folders (incl. linked ones) can render.
+            images::allow_project_assets(handle);
             let settings = config::read_settings(handle)?;
 
             // Watch the data folder so external file changes refresh the UI.
@@ -121,6 +128,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             storage::list_notes,
+            storage::list_all,
             storage::read_note,
             storage::note_modified,
             storage::save_note,
@@ -134,18 +142,41 @@ pub fn run() {
             storage::scan_tags,
             storage::duplicate_note,
             storage::reveal_note,
+            storage::create_folder,
+            storage::move_note,
+            storage::note_dir,
+            storage::list_folders,
+            storage::rename_folder,
+            storage::delete_folder,
+            storage::restore_folder,
             backup::export_backup,
             backup::reveal_file,
             backup::inspect_backup,
             backup::import_backup,
-            terminal::term_spawn,
-            terminal::term_write,
-            terminal::term_resize,
-            terminal::term_kill,
             links::backlinks,
             images::assets_path,
             images::save_image,
             images::import_image,
+            gallery::list_gallery,
+            gallery::save_gallery_image,
+            gallery::import_gallery_images,
+            gallery::trash_gallery_image,
+            files::list_project_dir,
+            files::read_project_file,
+            files::project_readme,
+            files::create_readme,
+            files::project_file_path,
+            files::open_project_file,
+            files::open_project_file_with,
+            files::reveal_project_file,
+            files::open_url,
+            git::git_info,
+            git::git_init,
+            git::git_log,
+            git::git_commit,
+            git::git_clone,
+            git::git_clone_cancel,
+            git::git_repo_name,
             images::unused_images,
             images::clean_unused_images,
             vault::storage_report,
@@ -162,7 +193,10 @@ pub fn run() {
             projects::restore_project,
             projects::project_folder,
             projects::open_project_folder,
+            projects::open_project_terminal,
             projects::sync_project_folders,
+            projects::link_project_folder,
+            projects::unlink_project_folder,
             todo::load_todos,
             trash::trash_tasks,
             trash::untrash_tasks,

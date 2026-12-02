@@ -163,7 +163,7 @@ export function Editor() {
     });
     viewRef.current = view;
     currentView = view;
-    loadAssetsDir(view);
+    const stopImages = loadAssetsDir(view);
     view.focus();
 
     // Hold the format bar back while a mouse selection is still being dragged.
@@ -189,6 +189,7 @@ export function Editor() {
       view.contentDOM.removeEventListener("keydown", key);
       window.removeEventListener("mouseup", up);
       window.removeEventListener("mousemove", move);
+      stopImages();
       view.destroy();
       if (currentView === view) currentView = null;
       viewRef.current = null;
@@ -235,7 +236,9 @@ export function Editor() {
       effects: [setViewing.of(viewing), readOnlyCompartment.reconfigure(readOnlyFor(viewing))],
     });
     setToolbar(null);
-    if (!viewing) view.focus();
+    // Back to editing: take the caret, unless the Files list has it (arrowing
+    // through it previews each note, and focus must stay in the list).
+    if (!viewing && !document.activeElement?.closest(".files-view")) view.focus();
   }, [viewing]);
 
   // Page zoom: Ctrl + / Ctrl - / Ctrl 0 and Ctrl+wheel scale the page only.

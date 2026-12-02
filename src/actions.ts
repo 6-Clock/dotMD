@@ -3,7 +3,6 @@ import { SCRATCH } from "./api";
 import { focusEditor } from "./components/Editor";
 import { editTitleOnOpen } from "./components/NoteHeader";
 import { focusTodoPanel } from "./components/TodoPanel";
-import { closeTerminal, cycleTerminal, newTerminal, useTerminals } from "./terminal";
 
 export type ActionId =
   | "save"
@@ -20,8 +19,6 @@ export type ActionId =
   | "viewCalendar"
   | "viewProjects"
   | "viewStorage"
-  | "viewTerminal"
-  | "newTerminal"
   | "viewSearch"
   | "viewSettings"
   | "toggleSidebar"
@@ -129,21 +126,6 @@ export const ACTIONS: Action[] = [
     run: () => st().setView("storage"),
   },
   {
-    id: "viewTerminal",
-    label: "Show Terminal",
-    defaultCombo: "Ctrl+`",
-    run: () => st().setView("terminal"),
-  },
-  {
-    id: "newTerminal",
-    label: "New terminal",
-    defaultCombo: "Ctrl+Shift+T",
-    run: () => {
-      useStore.setState({ activeView: "terminal", lastView: "terminal" });
-      newTerminal();
-    },
-  },
-  {
     id: "viewSearch",
     label: "Show Search panel",
     defaultCombo: "Ctrl+Shift+S",
@@ -194,12 +176,6 @@ export const ACTIONS: Action[] = [
     label: "Close tab",
     defaultCombo: "Ctrl+W",
     run: () => {
-      // On the Terminal page these act on terminal sessions, not note tabs.
-      if (onTerminal()) {
-        const a = useTerminals.getState().active;
-        if (a !== null) closeTerminal(a);
-        return;
-      }
       st().closeTab(st().currentNote).then(focusEditor);
     },
   },
@@ -207,17 +183,15 @@ export const ACTIONS: Action[] = [
     id: "nextTab",
     label: "Next tab",
     defaultCombo: "Ctrl+Tab",
-    run: () => (onTerminal() ? cycleTerminal(1) : st().cycleTab(1)),
+    run: () => st().cycleTab(1),
   },
   {
     id: "prevTab",
     label: "Previous tab",
     defaultCombo: "Ctrl+Shift+Tab",
-    run: () => (onTerminal() ? cycleTerminal(-1) : st().cycleTab(-1)),
+    run: () => st().cycleTab(-1),
   },
 ];
-
-const onTerminal = () => st().activeView === "terminal";
 
 const MODIFIER_KEYS = new Set(["Control", "Shift", "Alt", "Meta"]);
 

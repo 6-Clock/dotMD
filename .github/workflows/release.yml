@@ -3,8 +3,10 @@
 #
 # To cut a release:
 #   1. Bump "version" in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml
-#   2. git tag v0.1.0 && git push origin v0.1.0
-#   3. Wait for this workflow, then open Releases, check the draft, and Publish.
+#      (all three the same, e.g. 1.2.0), run `cargo check` in src-tauri/, commit, push
+#   2. git tag vX.Y.Z && git push origin vX.Y.Z   (the version you set, with a "v")
+#   3. Wait for this workflow, then open Releases, check the draft (it holds the
+#      Windows .exe and the Linux .deb, .rpm and .AppImage), and Publish.
 #
 # It can also be started by hand from the Actions tab (workflow_dispatch).
 #

@@ -8,6 +8,7 @@ import {
 import { EditorView } from "@codemirror/view";
 import { open } from "@tauri-apps/plugin-dialog";
 import * as api from "../api";
+import { useStore } from "../store";
 import { IMAGE_EXTS, insertImageLink } from "./images";
 import { linkSource } from "./links";
 
@@ -63,7 +64,7 @@ async function pickImage(view: EditorView) {
     view.focus();
     return;
   }
-  const link = await api.importImage(path).catch((e) => {
+  const link = await api.importImage(path, useStore.getState().currentNote).catch((e) => {
     console.error("image import failed", e);
     return null;
   });

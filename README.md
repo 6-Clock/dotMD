@@ -5,7 +5,7 @@
 <h1 align="center">dotMD</h1>
 
 <p align="center">
-  A fast, local Markdown scratchpad for Windows.
+  A fast, local Markdown scratchpad for Windows and Linux.
 </p>
 
 <p align="center">
@@ -47,8 +47,12 @@ dotMD has one idea at its core:
 
 ## Download
 
-1. Go to [**Releases**](https://github.com/6-Clock/dotMD/releases/latest) and
-   download `dotMD_<version>_x64-setup.exe`.
+Every release is on the [**Releases**](https://github.com/6-Clock/dotMD/releases/latest)
+page.
+
+### Windows
+
+1. Download `dotMD_<version>_x64-setup.exe` from the latest release.
 2. Run it. It installs for your user only (no admin prompt) and adds dotMD to
    the Start Menu.
 3. Open dotMD from the Start Menu, or press `Ctrl+Shift+J` from anywhere.
@@ -60,6 +64,26 @@ dotMD needs Windows 10 or 11. It uses Microsoft Edge WebView2, which Windows 11
 already has; on Windows 10 the installer downloads it if it's missing.
 Uninstall it from **Settings → Apps** like any other app. Your notes in
 `%APPDATA%\com.dotmd.app\` are kept.
+
+### Linux
+
+Download the package for your distribution from the latest release:
+
+- **Debian / Ubuntu:** `sudo apt install ./dotMD_<version>_amd64.deb`
+- **Fedora / openSUSE:** `sudo dnf install ./dotMD-<version>-1.x86_64.rpm`
+- **Anything else:** download `dotMD_<version>_amd64.AppImage`, then
+  `chmod +x` it and run it.
+
+A few things work differently on Linux:
+
+- **Tray icon:** GNOME hides tray icons unless you install the AppIndicator
+  extension. Without it, closing the window hides dotMD; open it again from
+  your app menu.
+- **Summon shortcut:** under Wayland, `Ctrl+Shift+J` may not work while
+  another app has focus, because Wayland doesn't let apps listen for global
+  keys.
+- **Open terminal:** dotMD opens the terminal named in `$TERMINAL`, or the
+  first common one it finds (GNOME Terminal, Konsole, kitty, …).
 
 ## Features
 
@@ -89,7 +113,7 @@ Uninstall it from **Settings → Apps** like any other app. Your notes in
   delete it
 - **Board** (one colour box per subject), **Calendar** (an agenda by day plus
   a whole-year view) and **Projects** (a page per subject with progress,
-  linked notes and a deadline planner)
+  its notes as a file tree and a deadline planner)
 
 <table>
   <tr>
@@ -108,19 +132,27 @@ Uninstall it from **Settings → Apps** like any other app. Your notes in
 - **Storage** view: disk usage and every image, note, task, project, subject
   and tag in one place, with right-click menus, a refresh button and the trash
 - Zip backups you can export and import (merge or replace)
-- A built-in terminal, six themes (four light, two dark) picked from preview
+- Each project is a real folder: its notes (any depth, any folders), its
+  pictures in `assets/` and its tasks in `TASKS.md`. Keep it in dotMD or
+  point it at a folder you already have, like a code repo. Open that folder
+  in your terminal or file manager in one click, so Claude Code or another
+  AI tool reads the notes and can tick off the tasks
+- Six themes (four light, two dark) picked from preview
   cards, a tray icon
 
 ## Your data
 
-Release builds keep everything in `%APPDATA%\com.dotmd.app\`:
+Release builds keep everything in `%APPDATA%\com.dotmd.app\` on Windows and
+`~/.local/share/com.dotmd.app/` on Linux:
 
 ```
 system/scratch.md    the inbox ("Untitled")
-notes/*.md           your notes (a project's notes in notes/<Project>/)
+notes/*.md           your notes
+notes/<Project>/     a project's folder: its notes, assets/ and TASKS.md
+                     (a project linked to a folder on disk keeps these there)
 assets/              pasted images, linked from notes as ../assets/<file>
 projects/*.md        one page per project (front matter + free text)
-todo.md              your to-dos, as a Markdown checklist
+todo.md              to-dos outside projects, as a Markdown checklist
 trash/               everything deleted, by type (notes, images, projects
                      with their tasks, tasks.md), dated, until you empty it
 settings.json        settings and keybindings
@@ -155,7 +187,6 @@ refreshes. Your unsaved edits always win.
 | `Ctrl+J` | Switch between the editor and your to-dos |
 | `Ctrl+Shift+B` / `C` / `P` | Board / Calendar / Projects |
 | `Ctrl+Shift+U` | Storage |
-| ``Ctrl+` `` · `Ctrl+Shift+T` | Terminal · new terminal |
 | `Ctrl+B` | Show / hide the side panel |
 | `Ctrl+Shift+M` | Focus + typewriter mode |
 | `Ctrl +` / `Ctrl −` / `Ctrl 0` | Page zoom |
@@ -169,19 +200,30 @@ Every binding except zoom can be changed in **Settings → Keybindings**.
 [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) (Rust via
 rustup, plus the MSVC build tools and Windows SDK on Windows).
 
+On Linux (Debian / Ubuntu) you also need the system libraries:
+
+```sh
+sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+```
+
 ```sh
 npm install
 npm run tauri dev      # run with hot reload
-npm run tauri build    # build the installer
+npm run tauri build    # build the Windows installer
+npm run tauri build -- --bundles deb,rpm,appimage   # build the Linux packages
 ```
 
-The installer lands in
-`src-tauri/target/release/bundle/nsis/dotMD_<version>_x64-setup.exe`.
+The Windows installer lands in
+`src-tauri/target/release/bundle/nsis/dotMD_<version>_x64-setup.exe`, the Linux
+packages in `src-tauri/target/release/bundle/{deb,rpm,appimage}/`.
 
-**Releasing:** bump the version in `package.json`, `src-tauri/tauri.conf.json`
-and `src-tauri/Cargo.toml`, then push a tag like `v0.1.0`. The
-[Release workflow](.github/workflows/release.yml) builds the installer on
-GitHub and attaches it to a draft release for you to publish.
+**Releasing:** set the same version in `package.json`,
+`src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml` (three numbers, like
+`1.2.0`), run `cargo check` in `src-tauri/`, commit, then push a matching tag
+like `v1.2.0`. The [Release workflow](.github/workflows/release.yml) builds the
+Windows installer and the Linux packages on GitHub and attaches them all to one
+draft release for you to publish. Don't create the release by hand: the
+workflow names the draft from the version in the files.
 
 If linking fails on Windows with `LNK1181: cannot open input file 'dbghelp.lib'`,
 the Build Tools install didn't register the SDK paths. Run
@@ -222,7 +264,7 @@ src/                       Frontend: React 19, TypeScript, Vite, Tailwind v4
 ├── actions.ts             Every keyboard shortcut, in one list
 ├── themes.ts              Theme presets and colour tokens
 ├── components/            Title bar, sidebar, editor page, tabs, menus…
-│   └── views/             Files, Board, Calendar, Projects, Storage, Terminal, Settings
+│   └── views/             Files, Board, Calendar, Projects, Storage, Settings
 ├── editor/                CodeMirror 6 extensions: styling, links, images,
 │                          slash commands, block handles, radial wheel
 └── styles/globals.css     All styling
@@ -237,10 +279,9 @@ src-tauri/src/             Backend: Rust
 ├── images.rs              Pasted / imported images in assets/
 ├── vault.rs               The Storage view: sizes, trash, cleanup
 ├── backup.rs              Zip export and import
-├── terminal.rs            The built-in terminal (a real PTY)
 ├── watcher.rs             Watches the data folder for outside changes
 ├── config.rs              settings.json and theme.css
-├── shell.rs               Tray icon, show / hide window
+├── shell.rs               Tray icon, show / hide window, open a terminal
 └── migrate.rs             One-time move from the app's old name (Toc)
 ```
 

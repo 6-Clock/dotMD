@@ -81,7 +81,7 @@ export function SearchOverlay() {
             >
               <span className="primary">{h.snippet}</span>
               <span className="secondary">
-                {h.title || h.name} · line {h.line}
+                {h.title || h.name.slice(h.name.lastIndexOf("/") + 1)} · line {h.line}
               </span>
             </div>
           ))}

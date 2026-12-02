@@ -4,14 +4,14 @@ import { SCRATCH } from "./api";
 import { nextSwatch } from "./subjects";
 
 type Overlay = "none" | "switcher" | "search";
-export type ViewId = "files" | "todo" | "board" | "calendar" | "projects" | "search" | "storage" | "terminal" | "settings";
+export type ViewId = "files" | "todo" | "board" | "calendar" | "projects" | "search" | "storage" | "settings";
 
 /** Views that take the whole main area (no side panel, editor hidden). */
 export const isFullView = (v: ViewId | null) =>
-  v === "board" || v === "calendar" || v === "projects" || v === "storage" || v === "terminal";
+  v === "board" || v === "calendar" || v === "projects" || v === "storage";
 
 // Activity-bar order for Ctrl+T keyboard navigation.
-const TOOLBAR_ORDER = ["files", "todo", "board", "calendar", "projects", "search", "storage", "terminal", "settings"] as const;
+const TOOLBAR_ORDER = ["files", "todo", "board", "calendar", "projects", "search", "storage", "settings"] as const;
 
 export type TodoFields = { subject?: string; deadline?: string; description?: string };
 
@@ -42,6 +42,8 @@ type AppState = {
   content: string;
   lastSaved: string; // dirty = content !== lastSaved
   notes: api.NoteMeta[];
+  /** Folders inside projects (empty ones too), refreshed with `notes`. */
+  folders: api.FolderMeta[];
   tags: api.TagCount[]; // #tags across all notes, busiest first
   activeTag: string | null; // Files panel filter
   trash: api.NoteMeta[]; // deleted notes, newest first
@@ -60,10 +62,18 @@ type AppState = {
   deleted: DeletedToast | null; // undo-delete toast
   deletedSubject: DeletedSubject | null; // undo toast for Board → Delete subject
   undo: UndoToast | null; // generic undo toast (Storage view actions)
+  notice: string | null; // a problem to tell the user (in place of window.alert)
   recording: string | null; // keybind capture in progress (settings UI)
   editingTodo: number | null; // index of todo open in the editor modal
   lightbox: { src: string; alt: string } | null; // enlarged editor image
   taskMenu: { x: number; y: number; todo: api.Todo } | null; // right-click menu on a task card
+  /** The task open in the viewer panel (click a task), plus the list it was
+   *  opened from (on-screen order, for ←/→). Held by identity, not index. */
+  viewing: { todo: api.Todo; list: api.Todo[] } | null;
+  /** Bumped by setEditingTodo: the panel starts editing the title. */
+  viewEditSeq: number;
+  /** A field in the task panel is being edited: outside reloads wait. */
+  viewEditing: boolean;
   trashSeq: number; // bumped when trash/ changes on disk (Storage reloads on it)
   tabs: string[]; // open editor tabs (note names), in order
   previewTab: string | null; // the one tab the next preview open replaces
@@ -128,6 +138,8 @@ type AppState = {
   setEditingTodo: (i: number | null) => void;
   setLightbox: (l: { src: string; alt: string } | null) => void;
   setTaskMenu: (m: { x: number; y: number; index: number } | null) => void;
+  /** Open the task viewer on `index`; `list` = the indices around it, in order. */
+  viewTodo: (index: number | null, list?: number[]) => void;
   ensureSubjectColors: () => void;
   setSubjectColor: (subject: string, swatch: string) => void;
   renameSubject: (from: string, to: string) => void;
@@ -137,6 +149,9 @@ type AppState = {
   showUndo: (message: string, run: () => void | Promise<void>) => void;
   runUndo: () => Promise<void>;
   dismissUndo: () => void;
+  /** Tell the user something went wrong (a toast, never a browser dialog). */
+  showNotice: (message: string) => void;
+  dismissNotice: () => void;
   unassignSubject: (subject: string) => void;
   removeTag: (tag: string) => Promise<number>;
 
@@ -144,14 +159,23 @@ type AppState = {
   /** Open a project's page in the Projects view (null = the index). */
   openProject: (name: string | null) => void;
   /** Create (or just open, if it exists) a project for this subject name. */
-  createProject: (name: string) => Promise<void>;
+  /** `folder` = an existing folder on disk to use as the project's directory. */
+  createProject: (name: string, folder?: string) => Promise<void>;
   updateProject: (project: api.Project) => void;
   deleteProject: (name: string) => Promise<void>;
-  /** Add / remove a note from a project's `notes:` list (no-op if already so). */
-  linkNote: (project: string, note: string) => void;
-  unlinkNote: (project: string, note: string) => void;
-  /** Create a new note, link it to the project and open it. */
-  newProjectNote: (project: string, name: string) => Promise<string | null>;
+  /** Move a note into a project's folder (top level) / back out to loose notes. */
+  linkNote: (project: string, note: string) => Promise<void>;
+  unlinkNote: (project: string, note: string) => Promise<void>;
+  /** Create a note in a project's folder (optionally a subfolder) and open it. */
+  newProjectNote: (project: string, name: string, folder?: string) => Promise<string | null>;
+  /** Move a note into `dest` ("" loose, `@stem`, `@stem/docs`). Returns an error or null. */
+  moveNote: (name: string, dest: string) => Promise<string | null>;
+  /** Create a folder in a project (`@stem/docs`). Returns an error or null. */
+  createFolder: (path: string) => Promise<string | null>;
+  /** Rename a project folder; its notes' tabs follow. Returns an error or null. */
+  renameFolder: (id: string, to: string) => Promise<string | null>;
+  /** Move a project folder (everything in it) to the trash, with an undo toast. */
+  deleteFolder: (id: string) => Promise<void>;
 };
 
 /** A one-off undo toast: the message and how to put things back. */
@@ -197,6 +221,7 @@ export const useStore = create<AppState>((set, get) => ({
   content: "",
   lastSaved: "",
   notes: [],
+  folders: [],
   tags: [],
   activeTag: null,
   trash: [],
@@ -215,10 +240,14 @@ export const useStore = create<AppState>((set, get) => ({
   deleted: null,
   deletedSubject: null,
   undo: null,
+  notice: null,
   recording: null,
   editingTodo: null,
   lightbox: null,
   taskMenu: null,
+  viewing: null,
+  viewEditSeq: 0,
+  viewEditing: false,
   trashSeq: 0,
   tabs: [SCRATCH],
   previewTab: null,
@@ -249,10 +278,19 @@ export const useStore = create<AppState>((set, get) => ({
     // Drop restored tabs whose notes vanished while dotMD was closed; a name
     // that only differs in case (the old "daily" page is now the note
     // "Daily") follows the note.
+    // Tabs saved before note ids (bare names) follow the note by its name.
     const known = new Set(get().notes.map((n) => n.name));
-    const byLower = new Map(get().notes.map((n) => [n.name.toLowerCase(), n.name]));
+    const byLower = new Map<string, string>();
+    for (const n of get().notes) {
+      const label = api.noteLabel(n.name).toLowerCase();
+      if (!byLower.has(label)) byLower.set(label, n.name);
+      byLower.set(n.name.toLowerCase(), n.name);
+    }
     const fix = (t: string) =>
       t === SCRATCH || known.has(t) ? t : (byLower.get(t.toLowerCase()) ?? "");
+    const locked = get().settings?.view_only_notes ?? [];
+    const fixedLocked = locked.map((n) => fix(n) || n);
+    if (fixedLocked.some((n, i) => n !== locked[i])) get().updateSettings({ view_only_notes: fixedLocked });
     const tabs = [...new Set(get().tabs.map(fix).filter(Boolean))];
     const cur = get().currentNote;
     if (cur && fix(cur) !== cur) {
@@ -284,11 +322,9 @@ export const useStore = create<AppState>((set, get) => ({
   },
 
   refreshNotes: async () => {
-    const [notes, tags] = await Promise.all([
-      api.listNotes().catch(() => []),
-      api.scanTags().catch(() => []),
-    ]);
-    set({ notes, tags });
+    // One walk over every note on disk (runs on each save and watcher event).
+    const lib = await api.listAll().catch(() => null);
+    if (lib) set({ notes: lib.notes, tags: lib.tags, folders: lib.folders });
   },
 
   refreshTrash: async () => {
@@ -301,8 +337,6 @@ export const useStore = create<AppState>((set, get) => ({
   // and the buffer is clean, fall back to scratch if it was deleted, and never
   // clobber unsaved edits.
   syncExternalNotes: async () => {
-    // A note dropped into a project folder (e.g. by Claude Code) joins it.
-    if (await api.syncProjectFolders().catch(() => false)) await get().refreshProjects();
     await get().refreshNotes();
     await get().refreshTrash();
     const { currentNote, content, lastSaved, notes } = get();
@@ -325,7 +359,9 @@ export const useStore = create<AppState>((set, get) => ({
 
   // External todo.md change: reload, unless a to-do edit modal is open.
   reloadTodos: async () => {
-    if (get().editingTodo !== null) return;
+    // Don't swap the list under a task being edited in the panel (its key
+    // could change and close it mid-edit); the edit's own save wins.
+    if (get().editingTodo !== null || get().viewEditing) return;
     const todos = await api.loadTodos().catch(() => null);
     if (todos) set({ todos });
     get().ensureSubjectColors();
@@ -392,7 +428,7 @@ export const useStore = create<AppState>((set, get) => ({
 
   // Ctrl+N: a fresh note named "New note" (then "New note 2", …).
   createNote: async () => {
-    const taken = new Set(get().notes.map((n) => n.name.toLowerCase()));
+    const taken = new Set(get().notes.filter((n) => !n.name.includes("/")).map((n) => n.name.toLowerCase()));
     let name = "New note";
     for (let n = 2; taken.has(name.toLowerCase()); n++) name = `New note ${n}`;
     return get()
@@ -483,27 +519,90 @@ export const useStore = create<AppState>((set, get) => ({
     // Flush first: a dirty `from` would be recreated by the next save, and the
     // rename rewrites [[links]] on disk, which must not race unsaved edits.
     await get().save();
+    let id: string;
     try {
-      await api.renameNote(from, to);
+      id = await api.renameNote(from, to);
     } catch (e) {
       console.error(e);
       return String(e);
     }
-    const { tabs, previewTab, currentNote, settings } = get();
-    setTabs(tabs.map((t) => (t === from ? to : t)));
-    if (settings?.view_only_notes?.includes(from)) {
-      get().updateSettings({ view_only_notes: settings.view_only_notes.map((n) => (n === from ? to : n)) });
-    }
-    if (previewTab === from) set({ previewTab: to });
-    if (currentNote === from) await loadNote(to);
-    else {
-      // The open note may have had its [[from]] links rewritten.
-      const disk = await api.readNote(currentNote).catch(() => null);
-      if (disk !== null && get().content === get().lastSaved) set({ content: disk, lastSaved: disk });
-    }
+    await remapNote(from, id);
     await get().refreshNotes();
     await get().refreshProjects(); // [[from]] in project files was rewritten too
     return null;
+  },
+
+  moveNote: async (name, dest) => {
+    await get().save();
+    let id: string;
+    try {
+      id = await api.moveNote(name, dest);
+    } catch (e) {
+      console.error(e);
+      return String(e);
+    }
+    await remapNote(name, id);
+    await get().refreshNotes();
+    return null;
+  },
+
+  createFolder: async (path) => {
+    try {
+      await api.createFolder(path);
+    } catch (e) {
+      return String(e).replace(/^Error:\s*/, "");
+    }
+    await get().refreshNotes();
+    return null;
+  },
+
+  renameFolder: async (id, to) => {
+    await get().save();
+    let next: string;
+    try {
+      next = await api.renameFolder(id, to);
+    } catch (e) {
+      return String(e).replace(/^Error:\s*/, "");
+    }
+    await remapIds((n) => (n.startsWith(`${id}/`) ? next + n.slice(id.length) : n));
+    await get().refreshNotes();
+    return null;
+  },
+
+  deleteFolder: async (id) => {
+    await get().save();
+    const inside = (n: string) => n.startsWith(`${id}/`);
+    let stem: string;
+    try {
+      stem = await api.deleteFolder(id);
+    } catch (e) {
+      get().showNotice(String(e));
+      return;
+    }
+    const { currentNote, settings, tabs, previewTab } = get();
+    // Drop every tab inside first, so closing the open one can't land on a
+    // sibling from the same (now trashed) folder and autosave recreate it.
+    const kept = tabs.filter((n) => !inside(n));
+    if (previewTab && inside(previewTab)) set({ previewTab: null });
+    if (inside(currentNote)) {
+      set({ lastSaved: get().content }); // don't let a save recreate it
+      const at = Math.max(0, tabs.indexOf(currentNote));
+      const next = kept[Math.min(at, kept.length - 1)];
+      setTabs(kept);
+      if (next) await get().openNote(next, "pin");
+      else closeEditor();
+    } else setTabs(kept);
+    const locked = settings?.view_only_notes ?? [];
+    if (locked.some(inside)) get().updateSettings({ view_only_notes: locked.filter((n) => !inside(n)) });
+    await get().refreshNotes();
+    await get().refreshTrash();
+    set((s) => ({ trashSeq: s.trashSeq + 1 }));
+    get().showUndo(`Moved folder “${api.noteLabel(id)}” to trash`, async () => {
+      await api.restoreFolder(stem).catch((e) => get().showNotice(String(e)));
+      await get().refreshNotes();
+      await get().refreshTrash();
+      set((s) => ({ trashSeq: s.trashSeq + 1 }));
+    });
   },
 
   // "File & clear": stash the current buffer as its own note and empty the
@@ -700,12 +799,29 @@ export const useStore = create<AppState>((set, get) => ({
     get().ensureSubjectColors();
   },
 
-  setEditingTodo: (i) => set({ editingTodo: i }),
+  // There is one task editor, the side panel: "edit" opens it there with
+  // the title in edit mode. (`editingTodo` stays null; kept for old guards.)
+  setEditingTodo: (i) => {
+    if (i === null) return;
+    get().viewTodo(i);
+    set((s) => ({ viewEditSeq: s.viewEditSeq + 1 }));
+  },
   setLightbox: (l) => set({ lightbox: l }),
   // The menu remembers the task, not its index, so a reload can't retarget it.
   setTaskMenu: (m) => {
     const todo = m ? get().todos[m.index] : undefined;
     set({ taskMenu: m && todo ? { x: m.x, y: m.y, todo } : null });
+  },
+  viewTodo: (index, list) => {
+    const todos = get().todos;
+    const todo = index === null ? undefined : todos[index];
+    if (!todo) return set({ viewing: null });
+    // No list given: keep the one already open when this task is in it.
+    const cur = get().viewing;
+    if (!list && cur && cur.list.some((t) => todoKey(t) === todoKey(todo)))
+      return set({ viewing: { todo, list: cur.list } });
+    const around = (list ?? [index!]).map((i) => todos[i]).filter(Boolean);
+    set({ viewing: { todo, list: around.length ? around : [todo] } });
   },
 
   // Give every subject that has no colour yet the next free iOS swatch.
@@ -745,13 +861,26 @@ export const useStore = create<AppState>((set, get) => ({
       delete map[from];
       get().updateSettings({ subject_colors: map });
     }
-    // A project follows its subject (merging into an existing one).
-    if (get().projects.some((p) => p.name === from)) {
+    // A project follows its subject (merging into an existing one). Its
+    // folder may move to a new stem, which changes its notes' ids
+    // (`@Old/…` → `@New/…`): save first, then move tabs and the open note over.
+    const proj = get().projects.find((p) => p.name === from);
+    if (proj) {
       if (get().activeProject === from) set({ activeProject: name });
-      api
-        .renameProject(from, name)
-        .catch((e) => console.error("rename project failed", e))
-        .then(() => get().refreshProjects());
+      const oldStem = proj.stem;
+      get()
+        .save()
+        .then(() => api.renameProject(from, name))
+        .catch((e) => get().showNotice(String(e)))
+        .then(async () => {
+          await get().refreshProjects();
+          const newStem = get().projects.find((p) => p.name === name)?.stem;
+          if (oldStem && newStem && newStem !== oldStem) {
+            const [a, b] = [`@${oldStem}/`, `@${newStem}/`];
+            await remapIds((id) => (id.startsWith(a) ? b + id.slice(a.length) : id));
+          }
+          await get().refreshNotes();
+        });
     }
     get().ensureSubjectColors();
   },
@@ -822,6 +951,8 @@ export const useStore = create<AppState>((set, get) => ({
     if (u) await u.run();
   },
   dismissUndo: () => set({ undo: null }),
+  showNotice: (message) => set({ notice: String(message).replace(/^Error:\s*/, "") }),
+  dismissNotice: () => set({ notice: null }),
 
   // Storage → Remove subject: tasks stay (now "No subject"), the colour goes.
   unassignSubject: (subject) => {
@@ -865,15 +996,26 @@ export const useStore = create<AppState>((set, get) => ({
 
   openProject: (name) => set({ activeView: "projects", lastView: "projects", activeProject: name }),
 
-  createProject: async (name) => {
+  createProject: async (name, folder = "") => {
     const n = name.trim();
     if (!n) return;
     // Snap to an existing subject's spelling so "cmpt361" joins "CMPT361".
     const known = [...get().todos.map((t) => t.subject), ...get().projects.map((p) => p.name)].find(
       (s) => s && s.toLowerCase() === n.toLowerCase(),
     );
-    const p = await api.createProject(known ?? n);
+    let p: api.Project;
+    try {
+      p = await api.createProject(known ?? n, folder);
+    } catch (e) {
+      get().showNotice(String(e));
+      return;
+    }
     await get().refreshProjects();
+    // A linked folder may already hold notes and a TASKS.md.
+    if (folder) {
+      await get().refreshNotes();
+      await get().reloadTodos();
+    }
     get().ensureSubjectColors();
     get().openProject(p.name);
   },
@@ -884,29 +1026,32 @@ export const useStore = create<AppState>((set, get) => ({
     api.updateProject(project).catch((e) => console.error("save project failed", e));
   },
 
-  linkNote: (project, note) => {
+  linkNote: async (project, note) => {
     const p = get().projects.find((x) => x.name === project);
-    if (!p || p.notes.includes(note)) return;
-    get().updateProject({ ...p, notes: [...p.notes, note] });
+    if (!p || note.startsWith(`@${p.stem}/`)) return;
+    const err = await get().moveNote(note, `@${p.stem}`);
+    if (err) get().showNotice(err);
   },
 
-  unlinkNote: (project, note) => {
+  unlinkNote: async (project, note) => {
     const p = get().projects.find((x) => x.name === project);
-    if (!p || !p.notes.includes(note)) return;
-    get().updateProject({ ...p, notes: p.notes.filter((n) => n !== note) });
+    if (!p || !note.startsWith(`@${p.stem}/`)) return;
+    const err = await get().moveNote(note, "");
+    if (err) get().showNotice(err);
   },
 
-  newProjectNote: async (project, name) => {
-    const n = name.trim();
-    if (!n) return null;
+  newProjectNote: async (project, name, folder = "") => {
+    const n = name.trim().replace(/\.md$/i, "");
+    const p = get().projects.find((x) => x.name === project);
+    if (!n || !p) return null;
+    const id = [`@${p.stem}`, folder, n].filter(Boolean).join("/");
     try {
-      await api.createNote(n);
+      await api.createNote(id);
     } catch (e) {
       return String(e);
     }
-    get().linkNote(project, n);
     await get().refreshNotes();
-    await get().openNote(n, "pin");
+    await get().openNote(id, "pin");
     return null;
   },
 
@@ -979,6 +1124,36 @@ function closeEditor() {
   useStore.getState().updateSettings({ last_note: "" });
 }
 
+// A note's id changed (rename / move): tabs, the preview tab, the Viewing
+// list and the open buffer follow it.
+async function remapNote(from: string, to: string) {
+  await remapIds((n) => (n === from ? to : n));
+}
+
+// Many ids changed at once (a folder rename): `map` gives each id's new one.
+async function remapIds(map: (id: string) => string) {
+  const s = useStore.getState();
+  if (s.tabs.some((t) => map(t) !== t)) setTabs(s.tabs.map(map));
+  const locked = s.settings?.view_only_notes ?? [];
+  if (locked.some((n) => map(n) !== n)) s.updateSettings({ view_only_notes: locked.map(map) });
+  if (s.previewTab && map(s.previewTab) !== s.previewTab) useStore.setState({ previewTab: map(s.previewTab) });
+  if (s.currentNote && map(s.currentNote) !== s.currentNote) {
+    // The caller saved before the move; anything typed since (content !==
+    // lastSaved) must survive the swap. Mark it saved so loadNote doesn't
+    // write it to the old path, load the new id, then put the edits back
+    // as unsaved so autosave writes them to the new file.
+    const typed = useStore.getState().content;
+    const dirty = typed !== useStore.getState().lastSaved;
+    useStore.setState({ lastSaved: typed });
+    await loadNote(map(s.currentNote));
+    if (dirty) useStore.setState({ content: typed });
+  } else if (s.currentNote) {
+    // The open note may have had its [[from]] links rewritten.
+    const disk = await api.readNote(s.currentNote).catch(() => null);
+    const now = useStore.getState();
+    if (disk !== null && now.content === now.lastSaved) useStore.setState({ content: disk, lastSaved: disk });
+  }
+}
 
 // Replace the tab list and persist it (restored on launch).
 function setTabs(tabs: string[]) {

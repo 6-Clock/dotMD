@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { Files, ListTodo, LayoutGrid, CalendarDays, Mountain, Search, HardDrive, Settings, SquareTerminal } from "lucide-react";
+import { Files, ListTodo, LayoutGrid, CalendarDays, FolderKanban, Search, HardDrive, Settings } from "lucide-react";
 import { useStore, type ViewId } from "../store";
 
 type Item = { key: string; label: string; Icon: typeof Files; pinned?: boolean };
@@ -11,10 +11,9 @@ const ITEMS: Item[] = [
   { key: "todo", label: "To-do", Icon: ListTodo },
   { key: "board", label: "Board", Icon: LayoutGrid },
   { key: "calendar", label: "Calendar", Icon: CalendarDays },
-  { key: "projects", label: "Projects", Icon: Mountain },
+  { key: "projects", label: "Projects", Icon: FolderKanban },
   { key: "search", label: "Search", Icon: Search },
   { key: "storage", label: "Storage", Icon: HardDrive },
-  { key: "terminal", label: "Terminal", Icon: SquareTerminal },
   { key: "settings", label: "Settings", Icon: Settings, pinned: true },
 ];
 

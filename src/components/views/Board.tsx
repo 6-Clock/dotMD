@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays } from "lucide-react";
 import { useStore } from "../../store";
 import { Eyes } from "../Eyes";
@@ -10,11 +10,37 @@ import { ContextMenu, type MenuItem } from "../ContextMenu";
 
 type Item = { todo: Todo; index: number };
 
+/** The `[data-nav]` element nearest `from` in an arrow's direction, by where
+ *  things sit on screen (boxes wrap into rows): distance along the arrow, plus
+ *  twice the sideways offset so a straight line wins. */
+function nearest(from: Element, all: Element[], key: string): Element | null {
+  const a = from.getBoundingClientRect();
+  const ax = a.left + a.width / 2;
+  const ay = a.top + a.height / 2;
+  let best: Element | null = null;
+  let bestScore = Infinity;
+  for (const el of all) {
+    if (el === from) continue;
+    const b = el.getBoundingClientRect();
+    const bx = b.left + b.width / 2;
+    const by = b.top + b.height / 2;
+    let along: number;
+    let side: number;
+    if (key === "ArrowDown") [along, side] = [b.top - a.bottom, bx - ax];
+    else if (key === "ArrowUp") [along, side] = [a.top - b.bottom, bx - ax];
+    else if (key === "ArrowRight") [along, side] = [b.left - a.right, by - ay];
+    else [along, side] = [a.left - b.right, by - ay];
+    if (along < -2) continue; // not in that direction
+    const score = Math.max(0, along) + 2 * Math.abs(side);
+    if (score < bestScore) [best, bestScore] = [el, score];
+  }
+  return best;
+}
+
 export function Board() {
   const todos = useStore((s) => s.todos);
   const projects = useStore((s) => s.projects);
   const toggleTodoAt = useStore((s) => s.toggleTodoAt);
-  const setEditingTodo = useStore((s) => s.setEditingTodo);
   const colors = useStore((s) => s.settings?.subject_colors);
   const setSubjectColor = useStore((s) => s.setSubjectColor);
   const addTodo = useStore((s) => s.addTodo);
@@ -27,6 +53,9 @@ export function Board() {
   const [renameTo, setRenameTo] = useState("");
   const [adding, setAdding] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  // Keyboard selection: a card (`t:<todo index>`) or an empty box (`b:<subject>`).
+  const [sel, setSel] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   // Group by subject, preserving first-appearance order; "No subject" last.
   // Within a column: open first (soonest deadline first), done at the bottom.
@@ -86,6 +115,53 @@ export function Board() {
     ];
   };
 
+  // Arrows walk the cards by screen position (↑/↓ through a box and on into
+  // the box above / below, ←/→ to the box beside it); Enter edits (on an
+  // empty box: adds); N adds a task to the selected box; Esc clears.
+  useEffect(() => rootRef.current?.focus(), []);
+  const keyState = useRef({ sel, columns, menu, renaming, adding, picking });
+  keyState.current = { sel, columns, menu, renaming, adding, picking };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const { sel, columns, menu, renaming, adding, picking } = keyState.current;
+      const st = useStore.getState();
+      if (menu || renaming !== null || adding !== null || picking || st.editingTodo !== null || st.taskMenu) return;
+      if (document.querySelector(".context-menu")) return;
+      const root = rootRef.current;
+      if (!root) return;
+      const all = [...root.querySelectorAll("[data-nav]")];
+      const cur = sel ? root.querySelector(`[data-nav="${CSS.escape(sel)}"]`) : null;
+      const subjectOf = (id: string) =>
+        id.startsWith("b:") ? id.slice(2) : (st.todos[Number(id.slice(2))]?.subject ?? "");
+      const k = e.key;
+      if (k.startsWith("Arrow") && all.length) {
+        const next = cur ? nearest(cur, all, k) : all[0];
+        if (next) {
+          const id = (next as HTMLElement).dataset.nav!;
+          setSel(id);
+          next.scrollIntoView({ block: "nearest" });
+        }
+      } else if (k === "Enter" && sel && cur) {
+        if (sel.startsWith("t:")) st.viewTodo(Number(sel.slice(2)));
+        else startAdd(sel.slice(2));
+      } else if ((k === "n" || k === "N") && sel && cur) {
+        startAdd(subjectOf(sel));
+      } else if (k === "n" || k === "N") {
+        // Nothing selected: the first box.
+        if (columns[0]) startAdd(columns[0].subject);
+      } else if (k === "Escape" && sel) {
+        setSel(null);
+      } else return;
+      e.preventDefault();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const today = todayIso();
   const open = todos.filter((t) => !t.done).length;
   const overdue = todos.filter((t) => !t.done && t.deadline && t.deadline < today).length;
@@ -103,7 +179,7 @@ export function Board() {
   }
 
   return (
-    <div className="board" onMouseDown={() => setPicking(null)}>
+    <div className="board" ref={rootRef} tabIndex={-1} onMouseDown={() => setPicking(null)}>
       <header className="view-head">
         <h1>Board</h1>
         <span className="view-sub">
@@ -118,7 +194,8 @@ export function Board() {
           const total = col.items.length;
           return (
             <section
-              className={`board-col ${col.subject ? "" : "neutral"}`}
+              className={`board-col ${col.subject ? "" : "neutral"} ${sel === `b:${col.subject}` ? "kb-sel" : ""}`}
+              data-nav={total === 0 ? `b:${col.subject}` : undefined}
               key={col.subject || "__none"}
               style={subjectStyle(col.subject, colors)}
             >
@@ -209,12 +286,16 @@ export function Board() {
                   const isToday = todo.deadline === today && !todo.done;
                   return (
                     <article
-                      className={`board-card ${todo.done ? "done" : ""}`}
+                      className={`board-card ${todo.done ? "done" : ""} ${sel === `t:${index}` ? "kb-sel" : ""}`}
                       key={index}
+                      data-nav={`t:${index}`}
                       tabIndex={0}
-                      onClick={() => setEditingTodo(index)}
+                      onClick={() => {
+                        setSel(`t:${index}`);
+                        useStore.getState().viewTodo(index, col.items.map((c) => c.index));
+                      }}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter") setEditingTodo(index);
+                        if (e.key === "Enter") useStore.getState().viewTodo(index, col.items.map((c) => c.index));
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();

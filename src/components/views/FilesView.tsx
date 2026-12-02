@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Plus, MoreHorizontal, RotateCcw, Search, Trash2, ChevronRight, X } from "lucide-react";
+import { Plus, MoreHorizontal, RotateCcw, Search, Trash2, ChevronRight, X, Folder } from "lucide-react";
 import { useStore } from "../../store";
 import { Eyes } from "../Eyes";
-import { SCRATCH, type NoteMeta } from "../../api";
+import { SCRATCH, noteLabel, noteFolder, type NoteMeta } from "../../api";
 import { focusEditor } from "../Editor";
 import { ContextMenu, type MenuItem } from "../ContextMenu";
 import { subjectStyle } from "../../subjects";
@@ -38,6 +38,9 @@ function fmtWhen(secs: number, today: number): string {
 
 const isProtected = (name: string) => name === SCRATCH;
 
+/** Keyboard-row id prefix for a project row (":" can't occur in a note id). */
+const PROJ = "proj:";
+
 export function FilesView() {
   const notes = useStore((s) => s.notes);
   const currentNote = useStore((s) => s.currentNote);
@@ -55,8 +58,9 @@ export function FilesView() {
   const restoreNote = useStore((s) => s.restoreNote);
   const projects = useStore((s) => s.projects);
   const subjectColors = useStore((s) => s.settings?.subject_colors);
-  const linkNote = useStore((s) => s.linkNote);
-  const unlinkNote = useStore((s) => s.unlinkNote);
+  const moveNote = useStore((s) => s.moveNote);
+  const openProject = useStore((s) => s.openProject);
+  const todos = useStore((s) => s.todos);
 
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
@@ -67,30 +71,46 @@ export function FilesView() {
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; names: string[] } | null>(null);
-  // Second menu: "Add to project…" → the project list, ✓ = every name is in it.
+  // Second menu: "Move to project…" → the project list, ✓ = every name is in it.
   const [projMenu, setProjMenu] = useState<{ x: number; y: number; names: string[] } | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
-  // note -> the projects it belongs to, for the row's colour dots.
-  const noteProjects = useMemo(() => {
-    const m = new Map<string, string[]>();
-    for (const p of projects) for (const n of p.notes) m.set(n, [...(m.get(n) ?? []), p.name]);
-    return m;
-  }, [projects]);
+  // A note lives in at most one project: the one whose folder holds it.
+  const projectOf = (name: string) => notes.find((n) => n.name === name)?.project ?? "";
 
+  // Moving a note puts the file in the project's folder (✓ = already there;
+  // picking it again moves the notes back out to loose notes).
   const projectItems = (names: string[]): MenuItem[] =>
     projects.length === 0
       ? [{ label: "No projects yet", disabled: true }]
       : projects.map((p) => {
-          const all = names.every((n) => p.notes.includes(n));
+          const all = names.every((n) => projectOf(n) === p.name);
           return {
             label: all ? `✓ ${p.name}` : p.name,
-            onClick: () => names.forEach((n) => (all ? unlinkNote(p.name, n) : linkNote(p.name, n))),
+            onClick: async () => {
+              for (const n of names) {
+                const err = await moveNote(n, all ? "" : `@${p.stem}`);
+                if (err) useStore.getState().showNotice(err);
+              }
+              setSelected(new Set());
+            },
           };
         });
   const toProjects = (names: string[]): MenuItem => ({
-    label: "Add to project…",
+    label: "Move to project…",
     onClick: () => menu && setTimeout(() => setProjMenu({ x: menu.x, y: menu.y, names }), 0),
   });
+
+  // Projects listed above the notes: name, note count, open-task count.
+  const projectRows = useMemo(
+    () =>
+      projects.map((p) => ({
+        p,
+        notes: notes.filter((n) => n.project === p.name).length,
+        open: todos.filter((t) => t.subject === p.name && !t.done).length,
+      })),
+    [projects, notes, todos],
+  );
 
   // note -> its #tags, for the row subtitle.
   const noteTags = useMemo(() => {
@@ -106,7 +126,9 @@ export function FilesView() {
       ? new Set(tags.find((t) => t.tag === activeTag)?.notes ?? [])
       : null;
     const q = filter.trim().toLowerCase();
-    return notes
+    // Project notes live on their project's page; a filter or tag reaches them too.
+    const scoped = q || tagNotes ? notes : notes.filter((n) => !n.project);
+    return scoped
       .filter((n) => !tagNotes || tagNotes.has(n.name))
       .filter((n) => !q || n.name.toLowerCase().includes(q) || n.title.toLowerCase().includes(q))
       .sort((a, b) => b.modified - a.modified);
@@ -136,13 +158,13 @@ export function FilesView() {
 
   const startRename = (name: string) => {
     setRenaming(name);
-    setRenameTo(name);
+    setRenameTo(noteLabel(name));
   };
 
   const commitRename = async (from: string) => {
     const to = renameTo.trim();
     setRenaming(null);
-    if (to && to !== from) await renameNote(from, to);
+    if (to && to !== noteLabel(from)) await renameNote(from, to);
   };
 
   const selectRange = (from: string, to: string) => {
@@ -170,6 +192,7 @@ export function FilesView() {
       setAnchor(name);
       openNote(name);
     }
+    setCursor(name);
   };
 
   // Build the menu for either a multi-selection or a single row.
@@ -195,14 +218,14 @@ export function FilesView() {
       return [
         { label: "Open", onClick: () => openNote(name, "pin") },
         { label: "Duplicate", onClick: () => duplicateNote(name) },
-        { label: "Reveal in file explorer", onClick: () => revealNote(name) },
+        { label: "Show in folder", onClick: () => revealNote(name) },
       ];
     }
     return [
       { label: "Open", onClick: () => openNote(name, "pin") },
       { label: "Rename", onClick: () => startRename(name) },
       { label: "Duplicate", onClick: () => duplicateNote(name) },
-      { label: "Reveal in file explorer", onClick: () => revealNote(name) },
+      { label: "Show in folder", onClick: () => revealNote(name) },
       toProjects([name]),
       { label: "-" },
       { label: "Delete", danger: true, onClick: () => removeNote(name) },
@@ -225,40 +248,77 @@ export function FilesView() {
     setMenu({ x: e.clientX, y: e.clientY, names });
   };
 
-  // F2 = rename, Delete = delete selection. Window-level so it works without a
-  // focused row; ignored while typing or when the context menu is open.
-  const selRef = useRef(selected);
-  selRef.current = selected;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if (menu) return;
-      const sel = [...selRef.current];
-      if (e.key === "F2" && sel.length === 1 && !isProtected(sel[0])) {
-        e.preventDefault();
-        startRename(sel[0]);
-      } else if (e.key === "Delete" && sel.length) {
-        const del = sel.filter((n) => !isProtected(n));
-        if (del.length) {
-          e.preventDefault();
-          removeNotes(del);
-          setSelected(new Set());
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [menu, removeNotes]);
+  // Keyboard: only while focus is in this panel (never while typing in a
+  // note). ↑/↓ walk the rows (projects, then notes) and preview each note;
+  // Shift extends the selection; Home/End; Enter pins + jumps into the editor
+  // (or opens the project); Esc back to the editor; F2 rename; Delete trash.
+  const showProjects = projectRows.length > 0 && !filter.trim() && !activeTag;
+  const navRows = useMemo(
+    () => [
+      ...(showProjects ? projectRows.map(({ p }) => `${PROJ}${p.name}`) : []),
+      ...visibleNotes.map((n) => n.name),
+    ],
+    [showProjects, projectRows, visibleNotes],
+  );
+  const [cursor, setCursor] = useState<string | null>(null);
+  useEffect(() => rootRef.current?.focus(), []);
+
+  const goTo = (id: string, extend: boolean) => {
+    setCursor(id);
+    rootRef.current
+      ?.querySelector(`[data-nav="${CSS.escape(id)}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+    if (id.startsWith(PROJ)) {
+      setSelected(new Set());
+      return;
+    }
+    if (extend && anchor && !anchor.startsWith(PROJ)) {
+      selectRange(anchor, id);
+      return;
+    }
+    setSelected(new Set([id]));
+    setAnchor(id);
+    openNote(id); // the preview tab; focus stays here
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    const tag = (e.target as HTMLElement).tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || menu || projMenu) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const sel = [...selected];
+    const at = navRows.indexOf(cursor ?? currentNote);
+    const k = e.key;
+    if ((k === "ArrowDown" || k === "ArrowUp") && navRows.length) {
+      const next = at < 0 ? 0 : Math.max(0, Math.min(navRows.length - 1, at + (k === "ArrowDown" ? 1 : -1)));
+      goTo(navRows[next], e.shiftKey);
+    } else if ((k === "Home" || k === "End") && navRows.length) {
+      goTo(navRows[k === "Home" ? 0 : navRows.length - 1], e.shiftKey);
+    } else if (k === "Enter" && at >= 0) {
+      const id = navRows[at];
+      if (id.startsWith(PROJ)) openProject(id.slice(PROJ.length));
+      else openNote(id, "pin").then(focusEditor);
+    } else if (k === "Escape") {
+      focusEditor();
+    } else if (k === "F2" && sel.length === 1 && !isProtected(sel[0])) {
+      startRename(sel[0]);
+    } else if (k === "Delete" && sel.length) {
+      const del = sel.filter((n) => !isProtected(n));
+      if (!del.length) return;
+      removeNotes(del);
+      setSelected(new Set());
+    } else return;
+    e.preventDefault();
+  };
 
   const count = visibleNotes.length;
+  const looseCount = notes.filter((n) => !n.project).length;
 
   return (
-    <div className="files-view">
+    <div className="files-view" ref={rootRef} tabIndex={0} onKeyDown={onKeyDown}>
       <header className="files-head">
         <h1>Files</h1>
-        <span className="files-count" aria-label={`${notes.length} notes`}>
-          {notes.length}
+        <span className="files-count" aria-label={`${looseCount} notes`}>
+          {looseCount}
         </span>
         <button className="files-new" title="New note" onClick={() => setCreating(true)}>
           <Plus size={14} strokeWidth={2.4} />
@@ -322,6 +382,34 @@ export function FilesView() {
           </div>
         )}
 
+        {showProjects && (
+          <section>
+            <h2 className="list-section">Projects</h2>
+            <div className="list-group">
+              {projectRows.map(({ p, notes: inIt, open }) => (
+                <div
+                  key={p.name}
+                  data-nav={`${PROJ}${p.name}`}
+                  className={`note-row proj-row ${cursor === `${PROJ}${p.name}` ? "selected" : ""}`}
+                  title={p.dir}
+                  onClick={() => openProject(p.name)}
+                >
+                  <span className="proj-row-icon" style={subjectStyle(p.name, subjectColors)}>
+                    <Folder size={11} strokeWidth={2.4} />
+                  </span>
+                  <span className="note-name">{p.name}</span>
+                  <span className="note-end">
+                    <span className="note-when">
+                      {inIt} {inIt === 1 ? "note" : "notes"}
+                      {open ? ` · ${open} open` : ""}
+                    </span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
         {sections.map((sec) => (
           <section key={sec.label}>
             <h2 className="list-section">{sec.label}</h2>
@@ -333,6 +421,7 @@ export function FilesView() {
                 return (
                   <div
                     key={n.name}
+                    data-nav={n.name}
                     className={`note-row ${active ? "active" : ""} ${isSel ? "selected" : ""}`}
                     onClick={(e) => (renaming === n.name ? undefined : onRowClick(e, n.name))}
                     onDoubleClick={() => renaming !== n.name && openNote(n.name, "pin")}
@@ -353,17 +442,17 @@ export function FilesView() {
                       />
                     ) : (
                       <>
-                        <span className="note-name" title={n.title && n.title !== n.name ? n.title : undefined}>
-                          {n.name}
+                        <span className="note-name" title={n.title && n.title !== noteLabel(n.name) ? n.title : undefined}>
+                          {noteLabel(n.name)}
+                          {n.path.includes("/") && <span className="note-folder"> · {noteFolder(n.path)}</span>}
                         </span>
-                        {(noteProjects.get(n.name) ?? []).slice(0, 3).map((p) => (
+                        {n.project && (
                           <span
-                            key={p}
                             className="note-proj"
-                            style={subjectStyle(p, subjectColors)}
-                            title={`In project ${p}`}
+                            style={subjectStyle(n.project, subjectColors)}
+                            title={`In project ${n.project}`}
                           />
-                        ))}
+                        )}
                         {rowTags[0] && <span className="note-tag">#{rowTags[0]}</span>}
                         {/* The stamp and the ⋯ share one slot; hover swaps them. */}
                         <span className="note-end">
@@ -371,7 +460,7 @@ export function FilesView() {
                           <button
                             className="row-more"
                             title="Actions"
-                            aria-label={`Actions for ${n.name}`}
+                            aria-label={`Actions for ${noteLabel(n.name)}`}
                             onClick={(e) => openMenu(e, n.name)}
                           >
                             <MoreHorizontal size={15} />

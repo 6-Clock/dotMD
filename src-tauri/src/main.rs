@@ -12,6 +12,8 @@ fn main() {
         && std::env::var_os("DISPLAY").is_some()
     {
         std::env::set_var("GDK_BACKEND", "x11");
+        // So a terminal opened from dotMD doesn't inherit it (shell.rs).
+        std::env::set_var("DOTMD_SET_GDK_BACKEND", "1");
     }
     dotmd_lib::run()
 }

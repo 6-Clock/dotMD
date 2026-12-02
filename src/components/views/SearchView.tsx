@@ -61,7 +61,7 @@ export function SearchView() {
                 <div className="note-text">
                   <span className="note-name wrap">{h.snippet}</span>
                   <span className="note-meta">
-                    <span className="note-when">{h.name}</span>
+                    <span className="note-when">{h.name.slice(h.name.lastIndexOf("/") + 1)}</span>
                     <span className="note-title">Line {h.line}</span>
                   </span>
                 </div>

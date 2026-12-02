@@ -233,8 +233,9 @@ the main area.
   the rest) and a scrolling agenda of day rows, two months deep, with an
   ink-tick month divider.
 - **Projects**: an index of square tiles (cover image or monogram, name, meta,
-  % bar); a project page is an organizer in one column: the progress card,
-  Tasks, then linked Notes.
+  % bar); a project page is a hero (title, description, Goal, path pill) over
+  ink section tabs, Overview (Gallery, Files, README), Tasks and Git, each
+  with its own rail.
 - **Storage**: total + three-part meter + legend, ink section tabs over a 2px
   heading rule, a toolbar (segmented sort, actions), then the list.
 
@@ -250,7 +251,7 @@ where something sits on top of something else:
 - **Sticker lift**: `0 0 0 3px var(--sticker-ring), 0 1px 2px, 0 5px 12px -3px`.
 - **Context menu**: translucent card + `backdrop-filter: blur(20px)`, `0 12px 34px`.
 - **Toast**: a big sticker: ink fill, ring, `0 14px 32px`, tilted.
-- **Overlays** (quick open, search, edit sheet, lightbox, image preview): a dark scrim; the content floats on it.
+- **Overlays** (quick open, search, lightbox, image preview): a dark scrim; the content floats on it.
 
 ### Named Rules
 **The Lift-Means-On-Top Rule.** Cards and rows don't cast shadows, not even on
@@ -287,7 +288,11 @@ shape: a 3px white ring, tilt and peel.
 - **Storage button** (`.st-btn`): card fill, 1px inset border ring, 30px tall,
   12.5px/650. Hover darkens the ring. `.danger` = red text, red ring on hover.
   `.armed` = solid red "Click again…" for 3s (`ConfirmButton`), the only
-  confirm step in the app, reserved for permanent deletes.
+  confirm step in the app, reserved for permanent deletes (and, in a menu,
+  "Stop using this folder"). `.quiet-icon` = muted icon that inks up on
+  hover (button rows like the project top bar and Notes head); `.on` = its
+  menu or picker is open (1.5px heading ring). Never a browser
+  `alert`/`confirm`.
 - **Chrome buttons**: transparent, muted, hover wash; lucide icons on `currentColor`.
 
 ### Tabs and segments
@@ -303,7 +308,10 @@ shape: a 3px white ring, tilt and peel.
 - **Open/current** = ink sticker (Files) or ink fill (quick open).
 - **Multi-select** = `--active` wash + 1.5px inset heading ring.
 - Click / Ctrl-click / Shift-click selection, `Ctrl+A`, `Delete`, `Esc`, and
-  `F2` where rename applies.
+  `F2` where rename applies. Arrows walk every list: Files previews each
+  note as you move (the open-note sticker follows), Storage adds `←/→` for
+  its tabs, and the Board moves by screen position with a 1.5px ink ring
+  (`.kb-sel`) on the selected card.
 
 ### Cards
 - Calendar task cards and Board cards: white on the ground, 12px radius, no
@@ -332,7 +340,9 @@ shape: a 3px white ring, tilt and peel.
   subjects, block handles, project notes. Popovers anchored to a button (the
   Projects note picker) use the same surface.
 - **Toasts**: tilted ink stickers with an Undo action (file-&-clear,
-  delete, delete subject, the generic Storage undo; 8s).
+  delete, delete subject, the generic Storage undo; 8s). Errors use the
+  **notice** toast (`store.showNotice`): same sticker, red alert mark, no
+  action, wraps, sits above the undo toasts, 6s.
 
 ### Storage meter
 A 10px pill split images / notes / trash: images in heading ink, notes in ink
@@ -372,31 +382,84 @@ current frame is the white-ring sticker. It stacks to one column under 760px.
   Overdue / This week / Next week labels, Sunday-first weeks, 6 rows max, hidden
   when nothing is due within two weeks). Built only from task deadlines.
 - **Project page body**: Tasks are one-line card rows; Notes is one card of
-  ruled rows. Secondary actions use `.st-btn`.
-- **Progress card** (`.pj-progress`): a paper card (14px, hairline, no
-  shadow) across the top of the page, in every theme. A Goal row (uppercase
-  label + inline field) over a hairline rule, then the big % (56px, 800,
-  muted "%") beside a row of tall segments, one per task: done = `--accent`
-  ink, open = `--active` wash, max 18px wide, left-aligned. Past 40 tasks it
-  shows 40 segments filled by %. Hovering a segment shows its task in a small
-  inked label (`--heading` fill, card-coloured text); click edits the task.
-  No tasks = outlined empty segments + "No tasks yet". The filled segments
-  sweep in once on open (staggered 14ms). No colour beyond ink: the subject
-  colour stays on the tile and logo.
+  ruled rows drawn as a file tree (folder rows with a chevron that turns
+  90°, children indented 18px a level; inline name fields are a grouped
+  fill with a 1.5px heading ring). Beside the Notes label, a muted pill says
+  where the files live ("In dotMD" or the linked path, start-truncated so
+  the folder's own name stays). Empty folders say "Empty". While a note is
+  dragged, the row that would take it gets the `--active` wash and a 1.5px
+  heading ring, and a small paper label (card, hairline, soft shadow)
+  follows the pointer. Secondary actions use `.st-btn`: the Notes head is
+  `NOTES n` · path pill · `+ New ▾` (New note / New folder menu) · `Move a
+  note in…`, wrapping when narrow. Rows carry `--indent` (depth × 18px) and
+  each row's hairline starts where its name starts. The top bar is back ·
+  Copy path · Terminal · Folder · ⋯ (30px, `.st-btn.quiet-icon`, icon-only ≤560px).
+  "Show in folder" is the one name for revealing a file or folder.
+- **Files**: a Projects section above the recency groups, one row each with
+  a 18px rounded square in the subject colour holding a folder glyph. A loose
+  note in a subfolder shows the folder after its name in muted text.
+- **Note header**: a project note's date line starts with its place,
+  "Project › docs" in body ink at 650, then a muted dot.
+- **Tabs**: Overview | Tasks N, Storage's ink section tabs on a 2px heading
+  rule under the hero (`1`/`2`). Main column and rail swap together, so the
+  frame never jumps. The hero keeps the Goal as one inline line and the path
+  pill (click copies, "Path copied" in heading ink for a moment).
+- **Gallery** (Overview): one row of 16:10 tiles, 12px radius, hairline, no
+  shadow, no tilt; hover darkens the ring and the picture scales 2%. A "+N"
+  tile (next picture blurred at 35% under an 800-weight count) expands the
+  grid. The keyboard pick is a 2px heading ring with a paper gap, drawn over
+  the picture. Empty = one dashed slot ("Paste a screenshot or add one…").
+  New pictures `pop-in`. Opening one uses the Storage image preview.
+- **Files** (Overview): `FILES` label, then a segmented **Notes | All files**
+  (grey track, never ink). All files lists the folder like GitHub: top level,
+  folders closed; notes keep their 650 weight, other files drop to 550 body
+  ink with a muted type icon, size where the preview line would be.
+- **README** (Overview, under Files): GitHub's layout in dotMD's tokens. A
+  paper card (14px, hairline) with a sticky 46px bar (book icon, README.md,
+  outline and pencil icon buttons), body 15px/1.6, h1/h2 ruled with a
+  hairline, tables with ground-tint stripes, code on `--code-bg` with a copy
+  button on hover, `--syn-*` colours. GitHub alerts keep their hues mixed
+  78% with the theme's text (content colour, so allowed), which lightens them
+  on dark papers. No README: a dashed "Add a README" slot.
+- **File preview**: a read-only paper sheet (16px, the page lift) on a light
+  42% scrim: name 15/800, path · size · lines, Open with… / Show in folder,
+  then mono 12.5/1.6 with muted line numbers. Esc closes.
+- **Git tab**: the log is one card of ruled rows per day under quiet labels
+  ("COMMITS ON NOV 24, 2026"): commit icon, subject 650, author · time, a
+  mono hash chip on the ground fill that says "Copied". A commit opens as a
+  page: History back + Newer/Older, a paper header (subject 20/800, body in
+  mono, author · time · hash), "N files changed +A −D", then one card per
+  file with a sticky header (status letter, path in mono, +/− in success and
+  danger, five 8px squares) over the diff: added rows a 13% success wash,
+  removed an 11% danger wash, hunk rows a 6% ink wash. The rail is a
+  Repository card (branch in a mono chip, commits, last commit, origin).
+  Empty states use the eyes; Git init is the ink button.
+- **Clone a repository…** (New project): mono URL field on the ground,
+  Clone into… folder button, ink Clone; while it runs a 6px ink meter and
+  git's own progress line, Cancel. The hint says it needs internet.
+- **Tasks tab**: task cards in
+  one full-width column, stacked top to bottom, under the quiet group labels. Cards: 16px radius, padding
+  16/18, neutral paper (`--card`) with a hairline border, never the project
+  colour; the next task up gets a 1.5px ink ring. Title 20/800 −0.03em, two lines; round 24px check ring;
+  description 13.5/1.55, up to four lines of plain text, in the card's soft ink;
+  then the first three checklist items (16px rounded boxes, tickable, "+N more"); grouped-fill pill chips
+  (24px, 11.5/700): due (red when overdue, "· in 3 days" muted), #tags, a
+  checklist n/m with a 28px bar; "Added 2w ago" bottom right. Overdue = a
+  1.5px red ring all round (never a side stripe). Hover darkens the ring, no
+  shadow. Done cards fold below, paper, 62% and struck through.
+  The progress card was removed; only the index tiles show a %.
 
-### Terminal
-Option C, "session rail". A 232px rail on the ground: a 22px/800 "Terminal"
-title with the ink **+** button, a ruled "Sessions N" label, then one row per
-session (folder name 13px/650 with a 6px status dot, the last command or folder
-under it in mono 11.5px muted). The open session is the sticker. Dots: success
-green = running, muted = idle, hollow ring = exited 0, danger = exited with an
-error. On the right, the paper sheet (16px, the page lift): a header (shell
-name, the folder in mono, quiet Restart / Close buttons) over a hairline, then
-the terminal on the card colour, mono 13px, ink block cursor, ANSI colours
-retuned as inks on light themes. An exited shell keeps its output and shows an
-"Exited · code N" sticker (red when the code isn't 0) with `Enter` / `Ctrl W`
-hints. No sessions = Eyes + an ink "New terminal" button. Mono is fine here:
-it's terminal output.
+### Task viewer
+Click a task anywhere: a paper panel floats in from the right (460px, 16px
+radius, the floating shadow, 260ms slide). Bar: the subject's colour square and
+name in its ink, "2 of 7" with ‹ ›, close. Then a 28px round check ringed in
+the subject colour beside a 26/800 title, grouped-fill pill chips (due, #tags,
+checklist n/m), a muted "Added …", and the description as Markdown at
+14.5/1.65 under a hairline, checklists tickable. It is the only task editor: under the title, quiet label · value rows
+(Subject with its colour square → swatch popover, Due, Added); a value turns
+into its field on click and saves at once. Footer: key hints, Delete in red
+on the right. Right-click is the menu, Edit… first (opens the panel with the
+title editing).
 
 ### Year grid (Calendar)
 Week rows, Sunday-first like the mini month: days 2px apart, weeks split by a

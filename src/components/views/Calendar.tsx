@@ -176,7 +176,6 @@ function YearProgress({ todayIso, onPick }: { todayIso: string; onPick: (iso: st
 export function Calendar() {
   const todos = useStore((s) => s.todos);
   const toggleTodoAt = useStore((s) => s.toggleTodoAt);
-  const setEditingTodo = useStore((s) => s.setEditingTodo);
   const colors = useStore((s) => s.settings?.subject_colors);
 
   const todayIso = ymd(new Date());
@@ -380,7 +379,7 @@ export function Calendar() {
         className={`ag-card ${t.done ? "done" : ""}`}
         style={subjectStyle(t.subject, colors)}
         tabIndex={0}
-        onClick={() => setEditingTodo(idx)}
+        onClick={() => useStore.getState().viewTodo(idx)}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -389,7 +388,7 @@ export function Calendar() {
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.stopPropagation();
-            setEditingTodo(idx);
+            useStore.getState().viewTodo(idx);
           }
         }}
       >

@@ -11,30 +11,60 @@ import * as api from "../api";
 import { useStore } from "../store";
 
 /* Inline images: a `![alt](../assets/file.png)` link renders as a block under
-   its line. Only links into the shared assets/ folder render (see images.rs);
-   web URLs and other paths stay plain text. Block widgets must come from a
-   StateField (a ViewPlugin can't provide them), unlike conceal.ts. */
+   its line. Relative paths resolve against the open note's folder, so a note
+   in a project (or a linked repo) shows `assets/x.png` / `../img/y.png` like
+   any Markdown viewer would; web URLs and absolute paths stay plain text.
+   Block widgets must come from a StateField (a ViewPlugin can't provide
+   them), unlike conceal.ts. */
 
-let assetsDir = "";
+/** Absolute folder of the open note ("" while unknown). */
+let noteDir = "";
 
-/** Re-run the image scan (once the assets path is known). */
+/** Re-run the image scan (once the note's folder is known). */
 const refreshImages = StateEffect.define<null>();
 
-/** Resolve the assets folder and re-render any images already in the doc. */
-export async function loadAssetsDir(view: EditorView) {
-  assetsDir = await api.assetsPath().catch(() => "");
-  if (assetsDir) view.dispatch({ effects: refreshImages.of(null) });
+/** Track the open note's folder and re-render images whenever it changes. */
+export function loadAssetsDir(view: EditorView) {
+  let seq = 0;
+  const load = (note: string) => {
+    const mine = ++seq;
+    noteDir = "";
+    if (!note) return;
+    api
+      .noteDir(note)
+      .then((dir) => {
+        if (mine !== seq) return; // switched again meanwhile
+        noteDir = dir;
+        view.dispatch({ effects: refreshImages.of(null) });
+      })
+      .catch(() => {});
+  };
+  load(useStore.getState().currentNote);
+  return useStore.subscribe((s, prev) => {
+    if (s.currentNote !== prev.currentNote) load(s.currentNote);
+  });
 }
 
-/** File name if `url` points into assets/, else null. */
+/** A relative image path (not a URL, not absolute), else null. */
 export function assetFile(url: string): string | null {
-  const m = /^(?:\.\.\/|\.\/)?assets\/([^/\\]+)$/.exec(url.trim());
-  return m ? m[1] : null;
+  const u = url.trim().replace(/^<|>$/g, "");
+  if (!u || /^[a-z][a-z0-9+.-]*:/i.test(u) || u.startsWith("/") || u.startsWith("\\")) return null;
+  return u;
+}
+
+/** `rel` joined onto `dir`, with `.` / `..` resolved. */
+function joinPath(dir: string, rel: string) {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  const parts = dir.split(/[\\/]/);
+  for (const seg of decodeURIComponent(rel).split(/[\\/]/)) {
+    if (seg === "..") parts.length > 1 && parts.pop();
+    else if (seg && seg !== ".") parts.push(seg);
+  }
+  return parts.join(sep);
 }
 
 function srcFor(file: string) {
-  const sep = assetsDir.includes("\\") ? "\\" : "/";
-  return convertFileSrc(`${assetsDir}${sep}${decodeURIComponent(file)}`);
+  return convertFileSrc(joinPath(noteDir, file));
 }
 
 class ImageWidget extends WidgetType {
@@ -79,7 +109,7 @@ class ImageWidget extends WidgetType {
 }
 
 function build(state: EditorState): DecorationSet {
-  if (!assetsDir) return Decoration.none;
+  if (!noteDir) return Decoration.none;
   const builder = new RangeSetBuilder<Decoration>();
   syntaxTree(state).iterate({
     enter: (node) => {
@@ -133,7 +163,7 @@ export function insertImageLink(view: EditorView, link: string) {
   view.focus();
 }
 
-const MIME_EXT: Record<string, string> = {
+export const MIME_EXT: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
   "image/gif": "gif",
@@ -143,8 +173,8 @@ const MIME_EXT: Record<string, string> = {
   "image/avif": "avif",
 };
 
-/** Ctrl+V with image data saves it into assets/ and links it. Text pastes
-    fall through to CodeMirror. */
+/** Ctrl+V with image data saves it next to the note (its project's assets/,
+    or the shared one) and links it. Text pastes fall through to CodeMirror. */
 export const imagePaste = EditorView.domEventHandlers({
   paste(event, view) {
     const item = Array.from(event.clipboardData?.items ?? []).find(
@@ -156,7 +186,7 @@ export const imagePaste = EditorView.domEventHandlers({
     const ext = MIME_EXT[item.type]; // read now: the item is dead after the event
     file
       .arrayBuffer()
-      .then((buf) => api.saveImage(new Uint8Array(buf), ext))
+      .then((buf) => api.saveImage(new Uint8Array(buf), ext, useStore.getState().currentNote))
       .then((link) => insertImageLink(view, link))
       .catch((e) => console.error("image paste failed", e));
     return true;

@@ -16,22 +16,48 @@ import { isConcealed, revealedLines, viewingField } from "./conceal";
 /* `[[note name]]` / `[[note name|label]]` links between notes (links.rs on
    the Rust side). Styled view shows just the name (or label) as a link off
    the active line; clicking opens the note, creating it if it doesn't exist.
-   Hover shows a preview card; typing `[[` (or `/con`) opens a note picker. */
+   Hover shows a preview card; typing `[[` (or `/con`) opens a note picker.
+   A target is a name (`spec`), a path in the project (`docs/spec`) or a full
+   id (`@Web/docs/spec`); see `resolve` for the order. */
 
 const LINK_RE = /\[\[([^[\]\n|]+)(?:\|([^[\]\n]+))?\]\]/g;
 
 /** Re-check link targets (dispatched when the notes list changes). */
 export const refreshLinks = StateEffect.define<null>();
 
-function noteNames(): string[] {
-  return useStore.getState().notes.map((n) => n.name);
-}
-
-/** The real note name for a link target (case-insensitive, like the disk). */
+/** The note id a link target means, seen from the open note
+ *  (case-insensitive, like the disk): a full id; else a path in the same
+ *  project; else a loose note; else a same-named note in the same project;
+ *  else the first note anywhere with that name. */
 function resolve(target: string): string | null {
   const t = target.trim().toLowerCase();
   if (t === SCRATCH) return t;
-  return noteNames().find((n) => n.toLowerCase() === t) ?? null;
+  const { notes, currentNote } = useStore.getState();
+  const byId = (id: string) => notes.find((n) => n.name.toLowerCase() === id)?.name;
+  if (t.startsWith("@")) return byId(t) ?? null;
+  const root = api.noteRoot(currentNote).toLowerCase();
+  const label = (n: api.NoteMeta) => api.noteLabel(n.name).toLowerCase();
+  return (
+    (root ? byId(`${root}/${t}`) : undefined) ??
+    byId(t) ??
+    (root ? notes.find((n) => n.name.toLowerCase().startsWith(`${root}/`) && label(n) === t)?.name : undefined) ??
+    notes.find((n) => label(n) === t)?.name ??
+    null
+  );
+}
+
+/** Where a missing link target gets created: in the open note's project. */
+function newTarget(target: string): string {
+  const root = api.noteRoot(useStore.getState().currentNote);
+  const t = target.trim();
+  return root && !t.startsWith("@") ? `${root}/${t}` : t;
+}
+
+/** The shortest link text that `resolve` maps back to note `id`. */
+function linkText(id: string): string {
+  const root = api.noteRoot(useStore.getState().currentNote);
+  const short = [api.noteLabel(id), root && id.startsWith(`${root}/`) ? id.slice(root.length + 1) : id];
+  return short.find((s) => resolve(s) === id) ?? id;
 }
 
 const hidden = Decoration.replace({});
@@ -87,7 +113,7 @@ export async function followLink(target: string) {
     await st.openNote(name);
     return;
   }
-  await st.newNote(target.trim()).catch((e) => console.error("create linked note failed", e));
+  await st.newNote(newTarget(target)).catch((e) => console.error("create linked note failed", e));
 }
 
 // Styled view: a plain click on a link (off the line being edited) follows it.
@@ -141,7 +167,7 @@ const linkHover = hoverTooltip(
           const body = document.createElement("div");
           body.className = "link-preview-body";
           const name = resolve(target);
-          title.textContent = name === SCRATCH ? "Untitled" : (name ?? target);
+          title.textContent = name === SCRATCH ? "Untitled" : name ? api.noteLabel(name) : target;
           if (!name) {
             body.textContent = "No note yet. Click to create it.";
             dom.classList.add("missing");
@@ -175,9 +201,18 @@ export function linkSource(context: CompletionContext): CompletionResult | null 
     const insert = `${name}]]`;
     view.dispatch({ changes: { from: f, to: closeTo, insert }, selection: { anchor: f + insert.length } });
   };
-  const options: Completion[] = noteNames()
-    .filter((n) => n !== current)
-    .map((n) => ({ label: n, type: "text", apply: pick(n) }));
+  const options: Completion[] = useStore
+    .getState()
+    .notes.filter((n) => n.name !== current)
+    .map((n) => {
+      const text = linkText(n.name);
+      return {
+        label: api.noteLabel(n.name),
+        detail: n.project ? [n.project, ...n.path.split("/").slice(0, -1)].join(" › ") : undefined,
+        type: "text",
+        apply: pick(text),
+      };
+    });
   if (query && !resolve(query)) {
     options.push({ label: query, detail: "Create note", type: "keyword", boost: -50, apply: pick(query) });
   }

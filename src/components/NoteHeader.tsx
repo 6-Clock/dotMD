@@ -43,7 +43,14 @@ export function NoteHeader() {
   const viewing = useStore((s) => !!s.settings?.view_only_notes?.includes(s.currentNote));
 
   const [modified, setModified] = useState(0);
-  const [draft, setDraft] = useState(currentNote);
+  const label = api.noteLabel(currentNote);
+  // A project note shows where it lives: "Project › docs".
+  const where = useStore((s) => {
+    const m = s.notes.find((n) => n.name === s.currentNote);
+    if (!m || (!m.project && !m.path.includes("/"))) return "";
+    return [m.project, ...m.path.split("/").slice(0, -1)].filter(Boolean).join(" › ");
+  });
+  const [draft, setDraft] = useState(label);
   const [error, setError] = useState<string | null>(null);
   const titleRef = useRef<HTMLInputElement | null>(null);
   const cancelled = useRef(false); // Esc: the blur that follows must not rename
@@ -54,7 +61,7 @@ export function NoteHeader() {
   }, [currentNote, lastSaved]);
 
   useEffect(() => {
-    setDraft(currentNote);
+    setDraft(api.noteLabel(currentNote));
     setError(null);
     if (!titlePending || !currentNote) return;
     titlePending = false;
@@ -83,14 +90,14 @@ export function NoteHeader() {
   const commit = async () => {
     const to = cancelled.current ? "" : draft.trim();
     cancelled.current = false;
-    if (!to || to === currentNote) {
-      setDraft(currentNote);
+    if (!to || to === label) {
+      setDraft(label);
       return;
     }
     const err = await renameNote(currentNote, to);
     if (err) {
       setError(err.replace(/^Error:\s*/, ""));
-      setDraft(currentNote);
+      setDraft(label);
     }
   };
 
@@ -101,8 +108,9 @@ export function NoteHeader() {
 
   return (
     <header className="note-header">
-      {(modified > 0 || viewing) && (
+      {(modified > 0 || viewing || where) && (
         <div className="note-date">
+          {where && <span className="note-where">{where}</span>}
           {modified > 0 && stamp(modified)}
           {viewing && (
             <span className="view-badge">
@@ -114,7 +122,7 @@ export function NoteHeader() {
       )}
 
       {fixed || viewing ? (
-        <h1 className="note-heading">{fixed ?? currentNote}</h1>
+        <h1 className="note-heading">{fixed ?? label}</h1>
       ) : (
         <input
           ref={titleRef}

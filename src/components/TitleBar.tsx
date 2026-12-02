@@ -9,8 +9,9 @@ import { THEME_EVENT, currentScheme } from "../themes";
 
 const appWindow = getCurrentWindow();
 
+/** How a note id is shown: its name (last segment); scratch = "Untitled". */
 export const displayName = (name: string) =>
-  !name ? "" : name === SCRATCH ? "Untitled" : name;
+  !name ? "" : name === SCRATCH ? "Untitled" : name.slice(name.lastIndexOf("/") + 1);
 
 const onThemeChange = (cb: () => void) => {
   window.addEventListener(THEME_EVENT, cb);

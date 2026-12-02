@@ -53,7 +53,7 @@ pub struct ProjectInfo {
 
 #[derive(Serialize)]
 pub struct TrashItem {
-    /// "note", "image", "project" or "task".
+    /// "note", "image", "project", "folder" or "task".
     pub kind: String,
     /// The restore id: note file stem, image file name, project folder name,
     /// or `<stamp>#<n>` for a task.
@@ -133,7 +133,6 @@ fn original_image(trash_name: &str) -> String {
 
 #[tauri::command]
 pub fn storage_report(app: AppHandle) -> Result<StorageReport, String> {
-    let notes_dir = storage::notes_dir(&app)?;
     let system = storage::system_dir(&app)?;
     let assets = assets_dir(&app)?;
     let image_files: Vec<String> = files_in(&assets).iter().map(|p| file_name(p)).collect();
@@ -145,10 +144,17 @@ pub fn storage_report(app: AppHandle) -> Result<StorageReport, String> {
     };
 
     let mut notes = Vec::new();
-    let live: Vec<PathBuf> = storage::note_files(&notes_dir).into_iter().map(|(_, p)| p).collect();
-    for (paths, is_system) in [(md_files(&system), true), (live, false)] {
-        for path in paths {
-            let name = stem(&path);
+    let mut owner: HashMap<String, String> = HashMap::new(); // note id -> project
+    let live: Vec<(String, PathBuf)> = storage::all_notes(&app)?
+        .into_iter()
+        .map(|n| {
+            owner.insert(n.id.clone(), n.project);
+            (n.id, n.path)
+        })
+        .collect();
+    let system_files: Vec<(String, PathBuf)> = md_files(&system).into_iter().map(|p| (stem(&p), p)).collect();
+    for (paths, is_system) in [(system_files, true), (live, false)] {
+        for (name, path) in paths {
             if is_system && name != SCRATCH {
                 continue;
             }
@@ -158,7 +164,7 @@ pub fn storage_report(app: AppHandle) -> Result<StorageReport, String> {
                 uses.entry((*f).clone()).or_default().0.push(name.clone());
             }
             notes.push(NoteInfo {
-                title: title_from(&content, &name),
+                title: title_from(&content, storage::label_of(&name)),
                 bytes: size_of(&path),
                 words: content.split_whitespace().count(),
                 images: linked.len(),
@@ -209,7 +215,12 @@ pub fn storage_report(app: AppHandle) -> Result<StorageReport, String> {
             .filter(|f| !f.is_empty())
             .map(|f| size_of(&assets.join(f)))
             .unwrap_or(0);
-        let linked: u64 = project.notes.iter().filter_map(|n| note_bytes.get(n.as_str())).sum();
+        // Its notes: everything in its directory.
+        let linked: u64 = note_bytes
+            .iter()
+            .filter(|(id, _)| owner.get(**id).is_some_and(|p| *p == project.name))
+            .map(|(_, b)| *b)
+            .sum();
         projects.push(ProjectInfo {
             bytes: size_of(&path) + logo + linked,
             modified: modified_secs(&path),
@@ -236,12 +247,41 @@ pub fn storage_report(app: AppHandle) -> Result<StorageReport, String> {
         let id = file_name(&path);
         trash.push(TrashItem {
             kind: "image".into(),
-            title: original_image(&id),
+            // A gallery picture's trash name carries its project: show the file.
+            title: {
+                let o = original_image(&id);
+                crate::gallery::split_trashed(&o).map(|(_, f)| f.to_string()).unwrap_or(o)
+            },
             detail: String::new(),
             bytes: size_of(&path),
             modified: trash::deleted_at(&id).unwrap_or_else(|| modified_secs(&path)),
             id,
         });
+    }
+    if let Ok(entries) = fs::read_dir(trash::folders_dir(&app)?) {
+        for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let id = file_name(&path);
+            let original = original_from_trash(&id);
+            // "Web › docs": where it came from.
+            let place = original
+                .split('/')
+                .enumerate()
+                .map(|(i, s)| if i == 0 { s.trim_start_matches('@') } else { s })
+                .collect::<Vec<_>>();
+            let notes = count_md(&path);
+            trash.push(TrashItem {
+                kind: "folder".into(),
+                title: storage::label_of(&original).to_string(),
+                detail: format!(
+                    "{notes} {} · {}",
+                    if notes == 1 { "note" } else { "notes" },
+                    place[..place.len().saturating_sub(1)].join(" › ")
+                ),
+                bytes: trash::dir_bytes(&path),
+                modified: trash::deleted_at(&id).unwrap_or_else(|| modified_secs(&path)),
+                id,
+            });
+        }
     }
     for g in trash::read_groups(&trash::tasks_file(&app)?) {
         let when = trash::deleted_at(&g.stamp).unwrap_or(0);
@@ -306,13 +346,32 @@ pub fn restore_image(app: AppHandle, id: String) -> Result<String, String> {
     if !src.is_file() {
         return Err("Trashed image not found".into());
     }
-    let original = plain_file(&original_image(&id))?;
-    let dest = assets.join(&original);
+    let original = original_image(&id);
+    // From a project's gallery: back into that gallery (the shared assets/
+    // if the project is gone).
+    let (dir, original) = match crate::gallery::split_trashed(&original) {
+        Some((stem, file)) => {
+            let file = plain_file(file)?;
+            (crate::gallery::dir_by_stem(&app, stem)?.unwrap_or(assets), file)
+        }
+        None => (assets, plain_file(&original)?),
+    };
+    let dest = dir.join(&original);
     if dest.exists() {
         return Err(format!("An image named {original} already exists"));
     }
-    fs::rename(&src, &dest).map_err(|e| e.to_string())?;
+    crate::storage::move_path(&src, &dest)?;
     Ok(original)
+}
+
+/// How many `.md` files a (trashed) folder holds, at any depth.
+fn count_md(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .map(|p| if p.is_dir() { count_md(&p) } else { usize::from(p.extension().and_then(|e| e.to_str()) == Some("md")) })
+        .sum()
 }
 
 fn trash_path(app: &AppHandle, item: &TrashRef) -> Result<PathBuf, String> {
@@ -320,6 +379,7 @@ fn trash_path(app: &AppHandle, item: &TrashRef) -> Result<PathBuf, String> {
         "note" => Ok(trash_dir(app)?.join(format!("{}.md", storage::clean_trash_id(&item.id)?))),
         "image" => Ok(trash::images_dir(app)?.join(plain_file(&item.id)?)),
         "project" => Ok(trash::projects_dir(app)?.join(plain_file(&item.id)?)),
+        "folder" => Ok(trash::folders_dir(app)?.join(storage::clean_trash_id(&item.id)?)),
         _ => Err("Unknown trash kind".into()),
     }
 }
@@ -359,7 +419,8 @@ pub fn empty_trash(app: AppHandle) -> Result<u64, String> {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
     }
-    if let Ok(entries) = fs::read_dir(trash::projects_dir(&app)?) {
+    for dir in [trash::projects_dir(&app)?, trash::folders_dir(&app)?] {
+        let Ok(entries) = fs::read_dir(dir) else { continue };
         for e in entries.flatten().filter(|e| e.path().is_dir()) {
             freed += trash::dir_bytes(&e.path());
             fs::remove_dir_all(e.path()).map_err(|e| e.to_string())?;
@@ -426,15 +487,15 @@ pub fn remove_tag(app: AppHandle, tag: String) -> Result<Vec<NoteText>, String> 
         return Err("No tag given".into());
     }
     let mut changed = Vec::new();
-    for (_, path) in storage::note_files(&storage::notes_dir(&app)?) {
-        let content = fs::read_to_string(&path).unwrap_or_default();
+    for n in storage::all_notes(&app)? {
+        let content = fs::read_to_string(&n.path).unwrap_or_default();
         if !extract_tags(&content).contains(&tag.to_lowercase()) {
             continue;
         }
         let next = strip_tag(&content, &tag);
         if next != content {
-            write_atomic(&path, &next)?;
-            changed.push(NoteText { name: stem(&path), content });
+            write_atomic(&n.path, &next)?;
+            changed.push(NoteText { name: n.id, content });
         }
     }
     Ok(changed)

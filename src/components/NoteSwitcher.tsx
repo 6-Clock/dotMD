@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { FileText } from "lucide-react";
 import { useStore } from "../store";
+import { noteLabel } from "../api";
 import { focusEditor } from "./Editor";
 
 export function NoteSwitcher() {
@@ -16,12 +17,13 @@ export function NoteSwitcher() {
   const filtered = useMemo(
     () =>
       notes.filter(
-        (n) => n.name.toLowerCase().includes(q) || n.title.toLowerCase().includes(q),
+        (n) => n.path.toLowerCase().includes(q) || n.title.toLowerCase().includes(q) || n.project.toLowerCase().includes(q),
       ),
     [notes, q],
   );
 
-  const exact = notes.some((n) => n.name.toLowerCase() === q);
+  // New notes from here are loose; a loose one with this name already exists?
+  const exact = notes.some((n) => !n.project && n.path.toLowerCase() === q);
   const canCreate = q.length > 0 && !exact;
 
   const close = () => {
@@ -80,9 +82,12 @@ export function NoteSwitcher() {
               onMouseEnter={() => setSel(i)}
               onClick={() => choose(i)}
             >
-              <span className="primary">{n.name}</span>
-              {n.title && n.title !== n.name && (
-                <span className="secondary">{n.title}</span>
+              <span className="primary">{noteLabel(n.name)}</span>
+              {n.project ? (
+                <span className="secondary">{[n.project, ...n.path.split("/").slice(0, -1)].join(" › ")}</span>
+              ) : (
+                n.title &&
+                n.title !== noteLabel(n.name) && <span className="secondary">{n.title}</span>
               )}
             </div>
           ))}

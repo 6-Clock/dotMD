@@ -2,6 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { Eye, X } from "lucide-react";
 import { useStore } from "../store";
 import { displayName } from "./TitleBar";
+
+/** "Project › docs › spec" for a project note's tooltip. */
+function projectPath(id: string) {
+  const meta = useStore.getState().notes.find((n) => n.name === id);
+  return meta ? [meta.project, ...meta.path.split("/")].join(" › ") : displayName(id);
+}
 import { focusEditor } from "./Editor";
 import { ModeMenu } from "./ModeMenu";
 
@@ -63,7 +69,7 @@ export function TabBar() {
               key={name}
               role="tab"
               aria-selected={active}
-              title={name}
+              title={name.startsWith("@") ? projectPath(name) : displayName(name)}
               className={[
                 "tab",
                 active ? "active" : "",
